@@ -24,6 +24,7 @@
 #include "agent_version.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
+#include "vm_lifecycle.h"
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <string.h>
@@ -75,6 +76,15 @@ static LONG g_headless_count;
 static LONG g_mcp_count;
 static AsbMcp *g_mcp;
 static HINSTANCE g_hinst;   /* captured in run_headless; passed to vm_display_idd */
+static HANDLE g_host_stop_event;
+static HANDLE g_host_ready_event;
+
+void headless_set_stop_event(HANDLE event) { g_host_stop_event = event; }
+void headless_set_ready_event(HANDLE event) { g_host_ready_event = event; }
+void headless_request_stop(void)
+{
+    if (g_host_stop_event) SetEvent(g_host_stop_event);
+}
 
 /* Per-VM display handles, keyed by VM unique_id (survives g_vms[] compaction). The
    window runs on its own thread inside vm_display_idd, so it never blocks the
@@ -288,7 +298,8 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
-        "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
+        "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,"
+        "\"gpuSharePercent\":%lu,\"networkMode\":%d,"
         "\"vlanId\":%lu,\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
@@ -297,14 +308,21 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
-        v->gpu_mode, v->network_mode, (unsigned long)v->vlan_id,
-        display_is_open(v->unique_id) ? "true" : "false");
+        v->gpu_mode, (unsigned long)v->gpu_share_percent, v->network_mode,
+        (unsigned long)v->vlan_id, display_is_open(v->unique_id) ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
+    pos += sprintf_s(out + pos, cap - pos, ",\"macAddress\":");
+    pos = append_wstr(out, cap, pos, v->mac_address);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
     pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
     pos = append_wstr(out, cap, pos, v->net_adapter);
-    pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s,\"agentVersion\":\"%s\"}",
+    pos += sprintf_s(out + pos, cap - pos,
+        ",\"autoStart\":%s,\"autoStartOrder\":%lu,\"autoStartDelayMs\":%lu,"
+        "\"diskResizeSupported\":%s,\"agentVersion\":\"%s\"}",
+        v->auto_start ? "true" : "false",
+        (unsigned long)v->auto_start_order,
+        (unsigned long)v->auto_start_delay_ms,
         v->disk_resize_supported ? "true" : "false", version[0] ? version : "unknown");
     return pos;
 }
@@ -379,6 +397,7 @@ static int build_host_info(char *buf, int cap)
     const GpuList *gpus = asb_gpu_list();
     wchar_t pd[MAX_PATH];
     int i, count, pos, vmCores = 0, vmRamMb = 0, vmHddGb = 0;
+    int allocated_cores = 0, allocated_ram_mb = 0, gpu_share_total = 0;
     ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     asb_default_disk_directory(pd,MAX_PATH);
     freeB.QuadPart = 0; GetDiskFreeSpaceExW(pd, &freeB, NULL, NULL);
@@ -386,16 +405,22 @@ static int build_host_info(char *buf, int cap)
     for (i = 0; i < count; i++) {
         VmInstance *v = asb_vm_instance(asb_vm_get(i));
         if (!v) continue;
+        allocated_cores += (int)v->cpu_cores;
+        allocated_ram_mb += (int)v->ram_mb;
+        gpu_share_total += (int)v->gpu_share_percent;
         if (v->running) { vmCores += (int)v->cpu_cores; vmRamMb += (int)v->ram_mb; }
         vmHddGb += (int)v->hdd_gb;
     }
     pos = sprintf_s(buf, cap,
         "{\"hostCores\":%lu,\"hostRamMb\":%llu,\"freeGb\":%llu,"
-        "\"vmCores\":%d,\"vmRamMb\":%d,\"vmHddGb\":%d,\"defaultDiskDirectory\":",
+        "\"vmCores\":%d,\"vmRamMb\":%d,\"vmHddGb\":%d,"
+        "\"allocatedCpuCores\":%d,\"allocatedRamMb\":%d,\"gpuShareTotal\":%d,"
+        "\"defaultDiskDirectory\":",
         (unsigned long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),
         (unsigned long long)(ms.ullTotalPhys / (1024ULL * 1024)),
         (unsigned long long)(freeB.QuadPart / (1024ULL * 1024 * 1024)),
-        vmCores, vmRamMb, vmHddGb);
+        vmCores, vmRamMb, vmHddGb,
+        allocated_cores, allocated_ram_mb, gpu_share_total);
     asb_default_disk_directory(pd, MAX_PATH);
     pos = append_wstr(buf, cap, pos, pd);
     pos += sprintf_s(buf + pos, cap - pos, ",\"gpus\":[");
@@ -1348,6 +1373,22 @@ static int handle_request(PHTTP_REQUEST req)
         send_json(req->RequestId, 200, "OK", buf);
         return 0;
     }
+    if (wcscmp(path, L"/v1/templates/rescan") == 0) {
+        if (verb != HttpVerbPOST) {
+            send_err(req->RequestId, 405, "Method Not Allowed", "method", "use POST");
+            return 0;
+        }
+        asb_template_rescan();
+        int count = asb_template_count();
+        pos = sprintf_s(buf, sizeof(buf), "{\"templates\":[");
+        for (i = 0; i < count; i++) {
+            if (i) pos += sprintf_s(buf + pos, sizeof(buf) - pos, ",");
+            pos = append_template_json(buf, sizeof(buf), pos, asb_template_id(i));
+        }
+        sprintf_s(buf + pos, sizeof(buf) - pos, "]}");
+        send_json(req->RequestId, 200, "OK", buf);
+        return 0;
+    }
     if (!wcsncmp(path,L"/v1/templates/",14) || !wcsncmp(path,L"/v1/template-ids/",17)) {
         BOOL by_id=!wcsncmp(path,L"/v1/template-ids/",17);
         AsbTemplateId template_id=by_id?asb_template_id_parse_w(path+17):asb_template_id_by_name(path+14);
@@ -1475,6 +1516,15 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
             }
+            if (api_json_get_int(body, L"gpuSharePercent", &iv)) {
+                if (iv < 0 || iv > 100) {
+                    SecureZeroMemory(pass, sizeof(pass));
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "gpuSharePercent must be between 0 and 100");
+                    return 0;
+                }
+                cfg.gpu_share_percent = (DWORD)iv;
+            }
             if (api_json_get_int(body, L"networkMode", &iv)) cfg.network_mode = iv;
             if (api_json_get_int(body, L"imageIndex", &iv)) {
                 if (iv < 1) {
@@ -1497,6 +1547,25 @@ static int handle_request(PHTTP_REQUEST req)
             if (api_json_get_bool(body, L"testMode", &bv)) cfg.test_mode = bv;
             if (api_json_get_bool(body, L"sshEnabled", &bv)) cfg.ssh_enabled = bv;
             if (api_json_get_bool(body, L"sshDeployKey", &bv)) cfg.ssh_deploy_key = bv;
+            if (api_json_get_bool(body, L"autoStart", &bv)) cfg.auto_start = bv;
+            if (api_json_get_int(body, L"autoStartOrder", &iv)) {
+                if (iv < 0 || iv > 1000000) {
+                    SecureZeroMemory(pass, sizeof(pass));
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "autoStartOrder must be between 0 and 1000000");
+                    return 0;
+                }
+                cfg.auto_start_order = (DWORD)iv;
+            }
+            if (api_json_get_int(body, L"autoStartDelayMs", &iv)) {
+                if (iv < 0 || iv > 3600000) {
+                    SecureZeroMemory(pass, sizeof(pass));
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "autoStartDelayMs must be between 0 and 3600000");
+                    return 0;
+                }
+                cfg.auto_start_delay_ms = (DWORD)iv;
+            }
             if (api_json_get_bool(body, L"isTemplate", &bv)) cfg.is_template = bv;
             if (!wcscmp(path,L"/v1/templates")) cfg.is_template=TRUE;
             if (asb_api_guest_support(1,os,cfg.is_template)==ERROR_CALL_NOT_IMPLEMENTED) {
@@ -1618,9 +1687,10 @@ static int handle_request(PHTTP_REQUEST req)
                 const wchar_t *body=request_body();
                 wchar_t gpu_id[512] = {0};
                 wchar_t adapter[256];
-                int iv, hdd_gb = 0, vlan_id = 0, gpu_mode = GPU_DEFAULT,
-                    network_mode = inst->network_mode;
-                BOOL has_gpu, has_adapter, has_network_mode, has_vlan;
+                int iv, hdd_gb = 0, vlan_id = 0, auto_order = 0, auto_delay = 0,
+                    gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
+                BOOL has_gpu, has_adapter, has_network_mode, has_vlan, bv;
+                BOOL has_auto_start = FALSE, has_auto_order = FALSE, has_auto_delay = FALSE;
                 HRESULT hr = S_OK;
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
@@ -1660,6 +1730,13 @@ static int handle_request(PHTTP_REQUEST req)
                     const char *error=asb_api_validate_ram_mb(iv);
                     if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
                 }
+                if (api_json_get_int(body, L"gpuSharePercent", &iv)) {
+                    if (iv < 0 || iv > 100) {
+                        send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                                 "gpuSharePercent must be between 0 and 100");
+                        return 0;
+                    }
+                }
                 if (api_json_has_key(body, L"hddGb") &&
                     (!api_json_get_int(body, L"hddGb", &hdd_gb) || hdd_gb < 1)) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be a positive whole number.");return 0;
@@ -1670,6 +1747,24 @@ static int handle_request(PHTTP_REQUEST req)
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
                              "vlanId must be between 0 and 4094");
                     return 0;
+                }
+                if (api_json_get_bool(body, L"autoStart", &bv))
+                    has_auto_start = TRUE;
+                if (api_json_get_int(body, L"autoStartOrder", &auto_order)) {
+                    if (auto_order < 0 || auto_order > 1000000) {
+                        send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                                 "autoStartOrder must be between 0 and 1000000");
+                        return 0;
+                    }
+                    has_auto_order = TRUE;
+                }
+                if (api_json_get_int(body, L"autoStartDelayMs", &auto_delay)) {
+                    if (auto_delay < 0 || auto_delay > 3600000) {
+                        send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                                 "autoStartDelayMs must be between 0 and 3600000");
+                        return 0;
+                    }
+                    has_auto_delay = TRUE;
                 }
                 has_network_mode = api_json_get_int(body, L"networkMode", &network_mode);
                 if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
@@ -1705,12 +1800,20 @@ static int handle_request(PHTTP_REQUEST req)
                 }
                 if (SUCCEEDED(hr) && has_vlan)
                     hr = asb_vm_set_vlan(vm, (DWORD)vlan_id);
+                if (SUCCEEDED(hr) && has_auto_start)
+                    hr = asb_vm_set_auto_start(vm, bv);
+                if (SUCCEEDED(hr) && has_auto_order)
+                    hr = asb_vm_set_auto_start_order(vm, (DWORD)auto_order);
+                if (SUCCEEDED(hr) && has_auto_delay)
+                    hr = asb_vm_set_auto_start_delay(vm, (DWORD)auto_delay);
                 if (api_json_get_int(body, L"ramMb", &iv))
                     hr = asb_vm_set_ram(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
+                if (SUCCEEDED(hr) && api_json_get_int(body, L"gpuSharePercent", &iv))
+                    hr = asb_vm_set_gpu_share(vm, (DWORD)iv);
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);
@@ -2351,50 +2454,88 @@ void asb_api_stop(void)
 
 /* ---- Entry ---- */
 
+static BOOL WINAPI headless_console_handler(DWORD type)
+{
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT ||
+        type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT ||
+        type == CTRL_SHUTDOWN_EVENT) {
+        headless_request_stop();
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void lifecycle_log_cb(const wchar_t *message)
+{
+    hlog(L"%s", message);
+}
+
 int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 {
-    HANDLE mtx, bt;
+    HANDLE mtx = NULL, bt = NULL;
+    HANDLE server_thread = NULL;
+    BOOL own_stop = FALSE, own_ready = FALSE;
+    BOOL api_started = FALSE, api_stopped = FALSE;
+    BOOL no_autostart = cmdline &&
+        (wcsstr(cmdline, L"--no-autostart") || wcsstr(cmdline, L"-no-autostart"));
+    int rc = 1;
 
-    (void)cmdline;
     open_log();
     InitializeCriticalSection(&g_ev_cs);
     InitializeConditionVariable(&g_ev_cv);
     g_api_initialized = TRUE;
     hlog(L"=== appsandbox --headless starting (pid %lu) ===", GetCurrentProcessId());
 
+    if (!g_host_stop_event) {
+        g_host_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        own_stop = TRUE;
+    }
+    if (!g_host_ready_event) {
+        g_host_ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        own_ready = TRUE;
+    }
+    if (!g_host_stop_event || !g_host_ready_event) {
+        hlog(L"FATAL: cannot create host lifecycle events (%lu).", GetLastError());
+        goto done;
+    }
+    if (own_stop) ResetEvent(g_host_stop_event);
+    if (own_ready) ResetEvent(g_host_ready_event);
+    SetConsoleCtrlHandler(headless_console_handler, TRUE);
+
     /* ---- Fail fast (with a clear CLI message) if prerequisites aren't met ---- */
     if (!is_elevated()) {
         cli_fail(L"App Sandbox --headless must be run as Administrator -- creating/running VMs "
                  L"via HCS and binding the local API both require elevation.");
-        if (g_log) { fclose(g_log); g_log = NULL; }
-        return 3;
+        rc = 3;
+        goto done;
     }
     {
         wchar_t why[256], m[512];
         if (!os_supported(why, 256)) {
             swprintf_s(m, 512, L"App Sandbox --headless: unsupported OS -- detected %s.", why);
             cli_fail(m);
-            if (g_log) { fclose(g_log); g_log = NULL; }
-            return 3;
+            rc = 3;
+            goto done;
         }
     }
     if (!prereq_check_all()) {
         cli_fail(L"App Sandbox --headless requires the 'VirtualMachinePlatform' Windows feature, "
                  L"which is not enabled. Enable it and reboot, e.g.:\r\n"
                  L"    dism /online /Enable-Feature /FeatureName:VirtualMachinePlatform /All");
-        if (g_log) { fclose(g_log); g_log = NULL; }
-        return 3;
+        rc = 3;
+        goto done;
     }
 
     mtx = CreateMutexW(NULL, FALSE, L"Global\\AppSandboxCoreHost");
-    if (!mtx) { hlog(L"FATAL: CreateMutex failed (%lu).", GetLastError()); return 1; }
+    if (!mtx) { hlog(L"FATAL: CreateMutex failed (%lu).", GetLastError()); goto done; }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         /* cli_fail, not just hlog: the loser's open_log failed (the running
            daemon holds headless.log with share-deny), so a log-only message
            would vanish -- tell the launching console/user directly. */
         cli_fail(L"AppSandbox is already running (the app window or another "
                  L"headless daemon). Only one instance can run at a time.");
-        return 2;
+        rc = 2;
+        goto done;
     }
     hlog(L"single-instance lock acquired.");
 
@@ -2402,18 +2543,60 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
     g_hinst = hInst;
 
     bt = CreateThread(NULL, 0, bootstrap_thread, NULL, 0, NULL);
-    if (!bt) { hlog(L"FATAL: bootstrap thread failed."); return 1; }
+    if (!bt) { hlog(L"FATAL: bootstrap thread failed."); goto done; }
     while (!g_init_done) Sleep(25);
     hlog(L"core initialized + reconnected (%d VMs).", asb_vm_count());
 
-    if (!asb_api_start(hInst, NULL)) { asb_cleanup(); return 1; }
-    WaitForSingleObject(g_server_thread, INFINITE);
-    asb_api_stop();
+    if (!asb_api_start(hInst, NULL)) {
+        hlog(L"FATAL: API startup failed.");
+        goto done;
+    }
+    api_started = TRUE;
+    server_thread = g_server_thread;
+    asb_lifecycle_set_logger(lifecycle_log_cb);
+    if (WaitForSingleObject(g_host_stop_event, 0) == WAIT_OBJECT_0)
+        hlog(L"stop requested before auto-start; skipping VM starts.");
+    else if (no_autostart) hlog(L"auto-start disabled by command line.");
+    else asb_lifecycle_start();
 
+    SetEvent(g_host_ready_event);
+
+    {
+        HANDLE waits[2] = { server_thread, g_host_stop_event };
+        DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (wait == WAIT_OBJECT_0 + 1)
+            hlog(L"host stop requested.");
+        else if (wait == WAIT_FAILED)
+            hlog(L"host wait failed (%lu).", GetLastError());
+    }
+
+    /* Tear down in this order: no new starts, no new API requests, then
+       guest shutdown, then force cleanup. */
+    asb_lifecycle_stop();
+    asb_api_stop();
+    api_stopped = TRUE;
+    asb_shutdown_all_gracefully(120000);
+    rc = 0;
+
+done:
+    asb_lifecycle_stop();
+    if (api_started && !api_stopped) asb_api_stop();
     asb_cleanup();
-    hlog(L"cleaned up (VMs terminated). exit 0.");
+    hlog(L"cleaned up (VMs terminated). exit %d.", rc);
+    SetConsoleCtrlHandler(headless_console_handler, FALSE);
     if (g_log) { fclose(g_log); g_log = NULL; }
-    ReleaseMutex(mtx);
-    CloseHandle(mtx);
-    return 0;
+    if (bt) CloseHandle(bt);
+    if (mtx) {
+        ReleaseMutex(mtx);
+        CloseHandle(mtx);
+    }
+    if (own_stop) {
+        CloseHandle(g_host_stop_event);
+        g_host_stop_event = NULL;
+    }
+    if (own_ready) {
+        CloseHandle(g_host_ready_event);
+        g_host_ready_event = NULL;
+    }
+    return rc;
 }

@@ -58,6 +58,7 @@ typedef struct {
     DWORD  image_index;            /* Windows ISO: 1-based install.wim image index; 0 = first image */
     DWORD  cpu_cores;
     int    gpu_mode;               /* ASB_GPU_NONE or ASB_GPU_DEFAULT */
+    DWORD  gpu_share_percent;      /* 0 = legacy/full; 1..100 = external scheduling hint */
     int    network_mode;           /* ASB_NET_NONE / NAT / EXTERNAL / INTERNAL */
     const wchar_t *net_adapter;    /* for external mode, or NULL for auto */
     DWORD  vlan_id;                /* External trunk VLAN (0 = untagged) */
@@ -66,6 +67,9 @@ typedef struct {
     BOOL   test_mode;              /* TRUE = disable Secure Boot (test-signed drivers) */
     BOOL   ssh_enabled;            /* TRUE = install OpenSSH Server in guest */
     BOOL   ssh_deploy_key;         /* TRUE = deploy the AppSandbox public key (needs ssh_enabled) */
+    BOOL   auto_start;             /* TRUE = lifecycle starts this VM when the host starts */
+    DWORD  auto_start_order;       /* lower starts first; 0 selects the default (100) */
+    DWORD  auto_start_delay_ms;    /* delay after the previous start attempt */
     BOOL   is_template;            /* TRUE = create as template VM */
     const wchar_t *disk_directory; /* parent for a new VM folder; NULL/empty = default */
     const wchar_t *gpu_id;
@@ -207,9 +211,13 @@ ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
 ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
+ASB_API HRESULT asb_vm_set_gpu_share(AsbVm vm, DWORD percent);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
 ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
 ASB_API HRESULT asb_vm_set_vlan(AsbVm vm, DWORD vlan_id);
+ASB_API HRESULT asb_vm_set_auto_start(AsbVm vm, BOOL enabled);
+ASB_API HRESULT asb_vm_set_auto_start_order(AsbVm vm, DWORD order);
+ASB_API HRESULT asb_vm_set_auto_start_delay(AsbVm vm, DWORD delay_ms);
 
 /* ---- Snapshots ---- */
 

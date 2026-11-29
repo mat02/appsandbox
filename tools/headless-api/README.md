@@ -16,9 +16,38 @@ for vm in c.list():
 
 ## Start AppSandbox
 
-**The regular AppSandbox GUI automatically starts both the API and MCP server.**
+The regular AppSandbox GUI automatically starts both the API and MCP server.
 Open AppSandbox normally to use either service. Headless mode is optional and
 runs the same services without the management window.
+
+### Windows service and VM auto-start
+
+Windows releases can run the headless host as the native `AppSandboxHost`
+service. Install only from an administrator-only directory such as
+`C:\Program Files\AppSandbox`:
+
+```powershell
+& 'C:\Program Files\AppSandbox\AppSandbox.exe' --install-service
+sc.exe start AppSandboxHost
+```
+
+The service runs as `LocalSystem`, starts at boot (delayed auto-start), accepts
+stop/shutdown/preshutdown, and gracefully asks running guests to shut down
+before forcing them. The GUI and service are mutually exclusive; stop the
+service before launching the GUI.
+
+VMs marked `AutoStart=1` are started once per host/service start, in ascending
+`AutoStartOrder`, with `AutoStartDelayMs` applied after the previous start
+attempt. A manually stopped VM stays stopped until the next host start. Use
+`--no-autostart` with `--headless` for maintenance:
+
+```powershell
+'C:\Program Files\AppSandbox\AppSandbox.exe' --headless --no-autostart
+```
+
+The API edit route accepts `autoStart`, `autoStartOrder`, and
+`autoStartDelayMs`. `vms.cfg` is writable/readable by SYSTEM and
+Administrators; run an external controller elevated.
 
 To run in headless mode, launch the host from an elevated terminal.
 
@@ -194,8 +223,9 @@ A VM status object contains:
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
-hddGb, cpuCores, gpuMode, networkMode, netAdapter, vlanId, displayOpen,
-gpuId, gpuName
+hddGb, cpuCores, gpuMode, gpuSharePercent, networkMode, netAdapter, vlanId,
+displayOpen, gpuId, gpuName, macAddress, autoStart, autoStartOrder,
+autoStartDelayMs
 ```
 
 Both hosts derive `state` using the same order:
@@ -264,9 +294,13 @@ Paths refer to files and directories on the host running AppSandbox.
 | `cpuCores` | At least 1. Omitted or zero uses 4. |
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
 | `gpuId` | Select a GPU from `host()["gpus"]` on Windows hosts. |
+| `gpuSharePercent` | External scheduling hint, `0..100`, not a hardware-enforced HCS setting. `25` models a four-VM split; AppSandbox GPU-PV still asks HCS for an available partition and shares the GPU dynamically. |
 | `networkMode` | Defaults to `1` NAT. Supported values are listed in `capabilities.networkModes`. |
 | `netAdapter` | Windows External networking adapter name or the `netAdapter` value of an existing switch from `host_status`. Use an empty string for automatic adapter selection. |
 | `vlanId` | Windows External network only: 802.1Q VLAN ID (0–4094) applied to the VM's HNS endpoint when attached to a trunk switch. Omitted or `0` leaves the endpoint untagged. |
+| `autoStart` | Start this VM once when the host starts. Ignored for templates. |
+| `autoStartOrder` | Lower numbers start first. Omitted/zero uses `100`. Valid `0..1000000`. |
+| `autoStartDelayMs` | Delay after the previous start attempt before starting this VM. `0..3600000`; default `0`. |
 | `adminUser` | Required guest account name. Ubuntu: at most 32 characters, starts with `[a-z_]`, then `[a-z0-9_-]`. Windows: at most 20 characters, subject to Windows account-name rules; for a VM, the account name must differ from its VM name. Native macOS: at most 63 UTF-8 bytes, no spaces or reserved names. |
 | `adminPass` | Required, nonempty guest account password. Ubuntu: at least 6 characters and at most 255 UTF-8 bytes. Windows: at most 127 UTF-16 code units. Native macOS: at least 4 characters and at most 127 UTF-8 bytes. |
 | `testMode` | Windows 11 guests only. Disable Secure Boot and enable Windows test-signing. |
@@ -301,11 +335,14 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 | `shutdown_daemon(force=False)` | `(status, body)`; stop AppSandbox; active VMs prevent shutdown unless forced |
 
 `host()` returns `hostCores`, `hostRamMb`, `freeGb`, `vmCores`, `vmRamMb`,
-`vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id`,
+`allocatedCpuCores`, `allocatedRamMb`, `gpuShareTotal`, `vmHddGb`,
+`defaultDiskDirectory`, and `gpus`. `vmCores`/`vmRamMb` count running VMs;
+`allocated*` count all VMs, running or stopped. GPU entries contain `id`,
 `name`, and `location`; macOS returns an empty GPU-selection list.
 
-`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `networkMode`,
-`netAdapter`, and `vlanId`. The VM must be stopped and its configuration
+`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `gpuSharePercent`,
+`networkMode`, `netAdapter`, `vlanId`, `autoStart`, `autoStartOrder`, and
+`autoStartDelayMs`. The VM must be stopped and its configuration
 unlocked. Names are fixed at creation. Query failures raise exceptions;
 action failures are returned in the `(status, body)` result.
 
@@ -590,6 +627,7 @@ place of `/template-ids/{template_id}`.
 | POST | `/vm-ids/{vm_id}/stop` | Force-stop |
 | POST | `/vm-ids/{vm_id}/delete` | Delete VM |
 | GET, POST | `/templates` | List completed templates or create one |
+| POST | `/templates/rescan` | Rescan the template library after a manual import |
 | GET, DELETE | `/template-ids/{template_id}` | Read/delete a template, or cancel a build where supported |
 | GET, POST, DELETE | `/vm-ids/{vm_id}/display` | Read viewer status, open/focus, or close |
 | POST | `/vm-ids/{vm_id}/screenshot` | PNG screenshot; optional `timeoutMs` |

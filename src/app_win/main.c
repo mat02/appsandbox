@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "ui.h"
 #include "headless.h"
+#include "host_service.h"
 #include "../backend_win/gpu_broker.h"
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow)
@@ -10,7 +11,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     HWND hwnd;
     MSG msg;
     int broker_result;
+    int service_result;
 
+    if (asb_host_service_dispatch(&service_result)) return service_result;
     if (asb_gpu_broker_dispatch(&broker_result)) return broker_result;
 
     (void)hPrevInstance;

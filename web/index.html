@@ -94,6 +94,7 @@
                     <div class="template-dropdown-list" id="template-dropdown-list"></div>
                     <input type="hidden" id="template-select" value="">
                 </div>
+                <button id="btn-template-rescan" class="disk-location-btn templates-supported win-only" title="Rescan the template library" onclick="sendCmd('rescanTemplates')">Rescan</button>
             </div>
 
             <label for="image-index" class="needs-image-index">Image Index:</label>
@@ -131,10 +132,16 @@
 
             <label for="gpu-mode">GPU:</label>
             <div class="form-row">
-                <select id="gpu-mode">
+                <select id="gpu-mode" onchange="onGpuModeChange()">
                     <option value="0">None</option>
                     <option value="1" selected>Default GPU</option>
                 </select>
+            </div>
+
+            <label for="gpu-share" id="gpu-share-label">GPU Share:</label>
+            <div class="form-row" id="gpu-share-row">
+                <input type="number" id="gpu-share" value="0" min="0" max="100" step="1" class="input-sm"> %
+                <span class="host-info">Scheduling hint; GPU is shared dynamically</span>
             </div>
 
             <label for="net-mode" class="windows-host-only">Network:</label>
@@ -172,6 +179,14 @@
                 <label class="needs-windows" title="Disable Secure Boot and enable test-signing (required to load the test-signed guest drivers)"><input type="checkbox" id="test-mode"> Test Mode</label>
                 <label title="Exposes the VM's sshd on a host-loopback port, tunnelled over vsock"><input type="checkbox" id="ssh-enabled" onchange="onSshToggle()"> SSH Server</label>
                 <label title="Deploy the AppSandbox SSH public key so you can connect with key auth (requires SSH Server)"><input type="checkbox" id="ssh-deploy-key" disabled> Deploy SSH key</label>
+                <label class="windows-host-only" title="Start this VM when the App Sandbox host service starts"><input type="checkbox" id="auto-start"> Start with host</label>
+            </div>
+
+            <label for="auto-start-order" class="windows-host-only">Auto-start:</label>
+            <div class="form-row windows-host-only">
+                <input type="number" id="auto-start-order" value="100" min="1" max="1000000" step="1" class="input-sm"> order
+                <input type="number" id="auto-start-delay" value="0" min="0" max="3600000" step="1" class="input-sm"> ms delay
+                <span class="host-info">Lower order starts first</span>
             </div>
         </div>
         </div>
@@ -228,11 +243,20 @@
 
                 <label for="edit-gpu-mode" class="win-only">GPU:</label>
                 <div class="form-row win-only">
-                    <select id="edit-gpu-mode">
+                    <select id="edit-gpu-mode" onchange="onEditGpuModeChange()">
                         <option value="0">None</option>
                         <option value="1">Default GPU</option>
                     </select>
                 </div>
+
+                <label for="edit-gpu-share" id="edit-gpu-share-label" class="win-only">GPU Share:</label>
+                <div class="form-row win-only" id="edit-gpu-share-row">
+                    <input type="number" id="edit-gpu-share" min="0" max="100" step="1" class="input-sm"> %
+                    <span class="host-info">Scheduling hint; GPU is shared</span>
+                </div>
+
+                <label class="win-only">MAC Address:</label>
+                <div class="form-row win-only"><span id="edit-mac" class="host-info"></span></div>
 
                 <label for="edit-net-mode" class="win-only">Network:</label>
                 <div class="form-row win-only">
@@ -249,6 +273,19 @@
                 <div class="form-row win-only">
                     <input type="number" id="edit-vlan-id" value="0" min="0" max="4094" step="1" class="input-sm">
                     <span id="edit-vlan-info" class="host-info">0 = untagged</span>
+                </div>
+
+                <label for="edit-auto-start" class="win-only">Host startup:</label>
+                <div class="form-row win-only">
+                    <label style="text-align:left"><input type="checkbox" id="edit-auto-start"> Start when the host starts</label>
+                    <span class="host-info">Applies once per host start</span>
+                </div>
+
+                <label for="edit-auto-start-order" class="win-only">Auto-start order:</label>
+                <div class="form-row win-only">
+                    <input type="number" id="edit-auto-start-order" value="100" min="1" max="1000000" step="1" class="input-sm"> order
+                    <input type="number" id="edit-auto-start-delay" value="0" min="0" max="3600000" step="1" class="input-sm"> ms delay
+                    <span class="host-info">Lower order starts first</span>
                 </div>
             </div>
             <span id="edit-vm-warn" class="field-warn" aria-live="polite"></span>

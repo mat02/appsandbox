@@ -9,6 +9,12 @@
    Returns the process exit code. */
 int run_headless(HINSTANCE hInst, const wchar_t *cmdline);
 
+/* Service integration: the SCM owns these events. run_headless() uses them
+   instead of creating its own and does not close caller-owned handles. */
+void headless_set_stop_event(HANDLE event);
+void headless_set_ready_event(HANDLE event);
+void headless_request_stop(void);
+
 #define WM_ASB_API_REQUEST (WM_APP + 30)
 #define WM_ASB_API_SHUTDOWN (WM_APP + 31)
 BOOL asb_api_start(HINSTANCE instance, HWND owner);

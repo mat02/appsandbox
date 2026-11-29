@@ -246,7 +246,9 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
     wchar_t route[2048];
     const char *tail=path+4;
     if (!strncmp(tail,"vms/",4)) { wmemcpy(route,L"/vm-ids/",8);prefix=8;tail+=4;length-=4; }
-    else if (!strncmp(tail,"templates/",10)) { wmemcpy(route,L"/template-ids/",14);prefix=14;tail+=10;length-=10; }
+    else if (!strncmp(tail,"templates/",10) && strncmp(tail,"templates/rescan",15)) {
+        wmemcpy(route,L"/template-ids/",14);prefix=14;tail+=10;length-=10;
+    }
     else { route[0]='/';prefix=1; }
     if (length>=2048-prefix) return 0;
     for (size_t i=0;i<length;++i) route[prefix+i]=(unsigned char)tail[i];
@@ -288,6 +290,9 @@ typedef struct { const wchar_t *name;int type;size_t limit; } Field;
 static const Field fields[]={
     {L"ramMb",API_JSON_NUMBER,0},{L"hddGb",API_JSON_NUMBER,0},
     {L"cpuCores",API_JSON_NUMBER,0},{L"gpuMode",API_JSON_NUMBER,0},
+    {L"gpuSharePercent",API_JSON_NUMBER,0},
+    {L"autoStart",API_JSON_TRUE,0},{L"autoStartOrder",API_JSON_NUMBER,0},
+    {L"autoStartDelayMs",API_JSON_NUMBER,0},
     {L"imageIndex",API_JSON_NUMBER,0},
     {L"networkMode",API_JSON_NUMBER,0},{L"vlanId",API_JSON_NUMBER,0},
     {L"snapIndex",API_JSON_NUMBER,0},
@@ -445,6 +450,7 @@ const char *asb_api_vm_fields_json(void)
     return "[\"id\",\"name\",\"osType\",\"osName\",\"diskDirectory\",\"state\",\"running\","
         "\"agentOnline\",\"installComplete\",\"building\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
-        "\"vlanId\",\"displayOpen\",\"gpuId\",\"gpuName\",\"diskResizeSupported\","
-        "\"agentVersion\"]";
+        "\"vlanId\",\"displayOpen\",\"gpuId\",\"gpuName\",\"macAddress\","
+        "\"gpuSharePercent\",\"autoStart\",\"autoStartOrder\",\"autoStartDelayMs\","
+        "\"diskResizeSupported\",\"agentVersion\"]";
 }

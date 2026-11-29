@@ -246,9 +246,12 @@ function updateHostInfo(info) {
         diskDirectory.value = info.defaultDiskDirectory;
     var el;
     el = document.getElementById('host-cpu');
-    if (el) el.textContent = 'Host: ' + info.hostCores + ' cores | VMs using: ' + info.vmCores;
+    if (el) el.textContent = 'Host: ' + info.hostCores + ' cores | VMs using: ' + info.vmCores +
+        (typeof info.allocatedCpuCores === 'number' ? ' | Allocated: ' + info.allocatedCpuCores : '');
     el = document.getElementById('host-ram');
-    if (el) el.textContent = 'Host: ' + info.hostRamMb + ' MB | VMs using: ' + info.vmRamMb + ' MB';
+    if (el) el.textContent = 'Host: ' + info.hostRamMb + ' MB | VMs using: ' + info.vmRamMb + ' MB' +
+        (typeof info.allocatedRamMb === 'number' ? ' | Allocated: ' + info.allocatedRamMb + ' MB' : '') +
+        (typeof info.gpuShareTotal === 'number' ? ' | GPU: ' + info.gpuShareTotal + '%' : '');
     document.getElementById('edit-host-cpu').textContent = document.getElementById('host-cpu').textContent;
     document.getElementById('edit-host-ram').textContent = document.getElementById('host-ram').textContent;
     if (previousDefault !== info.defaultDiskDirectory) refreshDiskSpaceInfo();
@@ -596,10 +599,22 @@ function createValidationError(isTemplate) {
         var input = document.getElementById(numericFields[i][0]);
         if (input.value === '' || !input.validity.valid) return numericFields[i][1];
     }
+    var gpuShare = document.getElementById('gpu-share');
+    if (!hostBridge.isMac && selectedGpu('gpu-mode').gpuMode === 1 &&
+        (gpuShare.value === '' || !gpuShare.validity.valid))
+        return 'GPU share must be a whole number between 0 and 100 percent.';
     if (!hostBridge.isMac && Number(document.getElementById('net-mode').value) === 2) {
         var vlanInput = document.getElementById('vlan-id');
         if (vlanInput.value === '' || !vlanInput.validity.valid)
             return 'VLAN ID must be a whole number between 0 and 4094.';
+    }
+    if (!hostBridge.isMac) {
+        var autoOrder = document.getElementById('auto-start-order');
+        var autoDelay = document.getElementById('auto-start-delay');
+        if (autoOrder.value === '' || !autoOrder.validity.valid)
+            return 'Auto-start order must be a whole number between 1 and 1000000.';
+        if (autoDelay.value === '' || !autoDelay.validity.valid)
+            return 'Auto-start delay must be a whole number between 0 and 3600000 ms.';
     }
 
     var path = selectedDiskDirectory();
@@ -702,10 +717,27 @@ function updateNetworkSelector(prefix) {
     return show === '';
 }
 
+function onGpuModeChange() {
+    var mode = selectedGpu('gpu-mode').gpuMode;
+    var show = (!hostBridge.isMac && mode === 1) ? '' : 'none';
+    document.getElementById('gpu-share').style.display = show;
+    document.getElementById('gpu-share-label').style.display = show;
+    document.getElementById('gpu-share-row').style.display = show;
+}
+
+function onEditGpuModeChange() {
+    var mode = selectedGpu('edit-gpu-mode').gpuMode;
+    var show = (!hostBridge.isMac && mode === 1) ? '' : 'none';
+    document.getElementById('edit-gpu-share').style.display = show;
+    document.getElementById('edit-gpu-share-label').style.display = show;
+    document.getElementById('edit-gpu-share-row').style.display = show;
+}
+
 function onNetModeChange(prefix = '') {
     if (updateNetworkSelector(prefix)) sendCmd('getAdapters');
 }
 onNetModeChange();
+onGpuModeChange();
 
 /* ---- Create VM ---- */
 
@@ -716,6 +748,7 @@ function gatherConfig() {
        Linux-version dropdown is dormant (see applyOsTypeUI). */
     var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
     var imageIndex = document.getElementById('image-index').valueAsNumber;
+    var gpuShare = document.getElementById('gpu-share').valueAsNumber;
     var netMode = hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value);
     var vlanId = document.getElementById('vlan-id').valueAsNumber;
     return {
@@ -734,6 +767,9 @@ function gatherConfig() {
         ramMb:       alignRamMb(document.getElementById('ram-size').valueAsNumber),
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
+        gpuSharePercent: (gpu.gpuMode === 1 && !hostBridge.isMac &&
+                          Number.isInteger(gpuShare) && gpuShare >= 0 && gpuShare <= 100)
+            ? gpuShare : undefined,
         gpuId:       gpu.gpuId,
         networkMode: netMode,
         netAdapter:  hostBridge.isMac ? '' : document.getElementById('net-adapter').value,
@@ -744,7 +780,16 @@ function gatherConfig() {
         adminConfirm: document.getElementById('admin-confirm').value,
         testMode:    document.getElementById('test-mode').checked,
         sshEnabled:  document.getElementById('ssh-enabled').checked,
-        sshDeployKey: document.getElementById('ssh-deploy-key').checked
+        sshDeployKey: document.getElementById('ssh-deploy-key').checked,
+        autoStart:    document.getElementById('auto-start').checked,
+        autoStartOrder: (function() {
+            var v = document.getElementById('auto-start-order').valueAsNumber;
+            return Number.isInteger(v) && v >= 1 && v <= 1000000 ? v : undefined;
+        })(),
+        autoStartDelayMs: (function() {
+            var v = document.getElementById('auto-start-delay').valueAsNumber;
+            return Number.isInteger(v) && v >= 0 && v <= 3600000 ? v : undefined;
+        })()
     };
 }
 
@@ -760,7 +805,11 @@ function onSshToggle() {
 function clearCreateForm() {
     document.getElementById('image-path').value = '';
     document.getElementById('image-index').value = 1;
+    document.getElementById('gpu-share').value = 0;
     document.getElementById('vlan-id').value = 0;
+    document.getElementById('auto-start').checked = false;
+    document.getElementById('auto-start-order').value = 100;
+    document.getElementById('auto-start-delay').value = 0;
     selectTemplate('', templateDefaultLabel());
     updateCreateButtons();
 }
@@ -909,6 +958,10 @@ function openCreateModal() {
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
+    document.getElementById('gpu-share').value = 0;
+    document.getElementById('auto-start').checked = false;
+    document.getElementById('auto-start-order').value = 100;
+    document.getElementById('auto-start-delay').value = 0;
     document.getElementById('net-mode').value = '1';
     document.getElementById('admin-user').value = 'user';
     document.getElementById('admin-pass').value = 'test123';
@@ -930,6 +983,7 @@ function openCreateModal() {
     document.getElementById('admin-pass-warn').textContent = '';
     checkPasswordMatch();
     onNetModeChange();
+    onGpuModeChange();
     applyOsTypeUI();   /* fires updateCreateButtons + revalidateVmName */
 
     document.getElementById('create-vm-overlay').classList.add('active');
@@ -1315,6 +1369,12 @@ function openEditVmModal(idx) {
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
     setGpuSelection('edit-gpu-mode', vm);
+    document.getElementById('edit-gpu-share').value = vm.gpuSharePercent || 0;
+    document.getElementById('edit-mac').textContent = vm.macAddress || '';
+    document.getElementById('edit-auto-start').checked = !!vm.autoStart;
+    document.getElementById('edit-auto-start-order').value = vm.autoStartOrder || 100;
+    document.getElementById('edit-auto-start-delay').value = vm.autoStartDelayMs || 0;
+    onEditGpuModeChange();
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
     document.getElementById('edit-vlan-id').value = vm.vlanId || 0;
@@ -1349,9 +1409,13 @@ function editVmValues() {
     };
     if (!hostBridge.isMac) {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
+        values.gpuSharePercent = document.getElementById('edit-gpu-share').valueAsNumber;
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
         values.vlanId = document.getElementById('edit-vlan-id').valueAsNumber;
+        values.autoStart = document.getElementById('edit-auto-start').checked;
+        values.autoStartOrder = document.getElementById('edit-auto-start-order').valueAsNumber;
+        values.autoStartDelayMs = document.getElementById('edit-auto-start-delay').valueAsNumber;
     }
     return values;
 }
@@ -1365,9 +1429,18 @@ function editVmValidationError(values) {
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    if (!hostBridge.isMac && values.gpuMode === 1 &&
+        (!Number.isInteger(values.gpuSharePercent) || values.gpuSharePercent < 0 || values.gpuSharePercent > 100))
+        return 'GPU share must be a whole number between 0 and 100 percent.';
     if (!hostBridge.isMac && values.networkMode === 2 &&
         (!Number.isInteger(values.vlanId) || values.vlanId < 0 || values.vlanId > 4094))
         return 'VLAN ID must be a whole number between 0 and 4094.';
+    if (!hostBridge.isMac &&
+        (!Number.isInteger(values.autoStartOrder) || values.autoStartOrder < 1 || values.autoStartOrder > 1000000))
+        return 'Auto-start order must be a whole number between 1 and 1000000.';
+    if (!hostBridge.isMac &&
+        (!Number.isInteger(values.autoStartDelayMs) || values.autoStartDelayMs < 0 || values.autoStartDelayMs > 3600000))
+        return 'Auto-start delay must be a whole number between 0 and 3600000 ms.';
     return '';
 }
 
@@ -1382,8 +1455,12 @@ function updateEditVmModal() {
     var disk = document.getElementById('edit-hdd-size');
     disk.min = vm.hddGb;
     if (!hostBridge.isMac) {
+        fields.gpuSharePercent = 'edit-gpu-share';
         fields.networkMode = 'edit-net-mode';
         fields.vlanId = 'edit-vlan-id';
+        fields.autoStart = 'edit-auto-start';
+        fields.autoStartOrder = 'edit-auto-start-order';
+        fields.autoStartDelayMs = 'edit-auto-start-delay';
         if (vm.netAdapter !== editVmState.initial.netAdapter) {
             if (values.netAdapter === (editVmState.initial.netAdapter || '')) {
                 editVmState.netAdapter = vm.netAdapter || '';
@@ -1399,9 +1476,12 @@ function updateEditVmModal() {
             return;
         }
         document.getElementById(fields[field]).value = vm[field];
+        if (field === 'autoStart')
+            document.getElementById(fields[field]).checked = !!vm[field];
         editVmState.initial[field] = vm[field];
     });
     updateNetworkSelector('edit-');
+    onEditGpuModeChange();
     if (!hostBridge.isMac && gpuSelectionValue(vm) !== gpuSelectionValue(editVmState.initial)) {
         if (gpuSelectionValue(values) !== gpuSelectionValue(editVmState.initial) &&
             gpuSelectionValue(values) !== gpuSelectionValue(vm)) conflict = true;
@@ -1447,8 +1527,13 @@ async function saveEditVm() {
     var values = editVmValues();
     var edits = [];
     var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
+    var gpuShareChanged = values.gpuMode === 1 &&
+        values.gpuSharePercent !== (draft.initial.gpuSharePercent || 0);
     var vlanChanged = values.networkMode === 2 &&
         values.vlanId !== (draft.initial.vlanId || 0);
+    var autoStartChanged = values.autoStart !== !!draft.initial.autoStart;
+    var autoOrderChanged = values.autoStartOrder !== (draft.initial.autoStartOrder || 100);
+    var autoDelayChanged = values.autoStartDelayMs !== (draft.initial.autoStartDelayMs || 0);
     if (values.ramMb !== draft.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
     if (!hostBridge.isMac && (values.networkMode !== draft.initial.networkMode ||
         (values.networkMode === 2 && adapterChanged))) {
@@ -1458,8 +1543,16 @@ async function saveEditVm() {
             netAdapter: values.networkMode === 2 ? netAdapter : undefined
         });
     }
+    if (!hostBridge.isMac && gpuShareChanged)
+        edits.push({ field: 'gpuSharePercent', value: String(values.gpuSharePercent) });
     if (!hostBridge.isMac && vlanChanged)
         edits.push({ field: 'vlanId', value: String(values.vlanId) });
+    if (!hostBridge.isMac && autoStartChanged)
+        edits.push({ field: 'autoStart', value: values.autoStart ? 'true' : 'false' });
+    if (!hostBridge.isMac && autoOrderChanged)
+        edits.push({ field: 'autoStartOrder', value: String(values.autoStartOrder) });
+    if (!hostBridge.isMac && autoDelayChanged)
+        edits.push({ field: 'autoStartDelayMs', value: String(values.autoStartDelayMs) });
     ['ramMb', 'cpuCores'].forEach(function(field) {
         if (values[field] !== draft.initial[field] && values[field] !== vm[field])
             edits.push({ field: field, value: String(values[field]) });

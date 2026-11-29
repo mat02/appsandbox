@@ -814,6 +814,8 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"GpuName=%s\n", VM_AT(i).gpu_name);
         if (VM_AT(i).gpu_id[0])
             fwprintf(f, L"GpuId=%s\n", VM_AT(i).gpu_id);
+        if (VM_AT(i).gpu_share_percent)
+            fwprintf(f, L"GpuSharePercent=%lu\n", VM_AT(i).gpu_share_percent);
         fwprintf(f, L"NetworkMode=%d\n", VM_AT(i).network_mode);
         if (VM_AT(i).vlan_id)
             fwprintf(f, L"VlanId=%lu\n", VM_AT(i).vlan_id);
@@ -827,6 +829,12 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"NatIp=%S\n", VM_AT(i).nat_ip);
         if (VM_AT(i).is_template)
             fwprintf(f, L"IsTemplate=1\n");
+        if (VM_AT(i).auto_start)
+            fwprintf(f, L"AutoStart=1\n");
+        if (VM_AT(i).auto_start_order != 100)
+            fwprintf(f, L"AutoStartOrder=%lu\n", VM_AT(i).auto_start_order);
+        if (VM_AT(i).auto_start_delay_ms)
+            fwprintf(f, L"AutoStartDelayMs=%lu\n", VM_AT(i).auto_start_delay_ms);
         if (VM_AT(i).test_mode)
             fwprintf(f, L"TestMode=1\n");
         if (VM_AT(i).admin_user[0])
@@ -935,6 +943,7 @@ static void load_vm_list(void)
             if (g_vm_count >= ASB_MAX_VMS) break;
             vm = &VM_AT(g_vm_count);
             ZeroMemory(vm, sizeof(VmInstance));
+            vm->auto_start_order = 100;
             g_vm_count++;
             continue;
         }
@@ -1003,6 +1012,8 @@ static void load_vm_list(void)
             wcscpy_s(vm->gpu_name, 256, line + 8);
         else if (wcsncmp(line, L"GpuId=", 6) == 0)
             wcsncpy_s(vm->gpu_id, ARRAYSIZE(vm->gpu_id), line + 6, _TRUNCATE);
+        else if (wcsncmp(line, L"GpuSharePercent=", 16) == 0)
+            vm->gpu_share_percent = (DWORD)_wtoi(line + 16);
         else if (wcsncmp(line, L"GpuDevicePath=", 14) == 0)
             { /* ignored - backwards compat */ }
         else if (wcsncmp(line, L"NetworkMode=", 12) == 0)
@@ -1021,6 +1032,12 @@ static void load_vm_list(void)
             WideCharToMultiByte(CP_UTF8, 0, line + 6, -1, vm->nat_ip, sizeof(vm->nat_ip), NULL, NULL);
         else if (wcsncmp(line, L"IsTemplate=", 11) == 0)
             vm->is_template = (_wtoi(line + 11) != 0);
+        else if (wcsncmp(line, L"AutoStart=", 10) == 0)
+            vm->auto_start = (_wtoi(line + 10) != 0);
+        else if (wcsncmp(line, L"AutoStartOrder=", 15) == 0)
+            vm->auto_start_order = (DWORD)_wtoi(line + 15);
+        else if (wcsncmp(line, L"AutoStartDelayMs=", 17) == 0)
+            vm->auto_start_delay_ms = (DWORD)_wtoi(line + 17);
         else if (wcsncmp(line, L"TestMode=", 9) == 0)
             vm->test_mode = (_wtoi(line + 9) != 0);
         else if (wcsncmp(line, L"AdminUser=", 10) == 0)
@@ -1910,6 +1927,7 @@ done:
                     inst->running = TRUE;
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
+                    inst->gpu_share_percent = heap_inst->gpu_share_percent;
                     memcpy(&inst->gpu_shares, &heap_inst->gpu_shares, sizeof(inst->gpu_shares));
                     update_vm_gpu_name(inst);
                     inst->network_mode = heap_inst->network_mode;
@@ -3021,6 +3039,7 @@ done:
                     inst->running = TRUE;
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
+                    inst->gpu_share_percent = heap_inst->gpu_share_percent;
                     update_vm_gpu_name(inst);
                     inst->network_mode = heap_inst->network_mode;
                     inst->network_id = args->network_id;
@@ -3545,6 +3564,12 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
                                                     config->name, config->is_template);
         if (!error) error = asb_validate_password(effective_os, config->password);
         if (!error) error = asb_validate_gpu_selection(config->gpu_mode, config->gpu_id);
+        if (!error && config->gpu_share_percent > 100)
+            error = L"GPU share must be between 0 and 100 percent.";
+        if (!error && config->auto_start_order > 1000000)
+            error = L"Auto-start order must be between 0 and 1000000.";
+        if (!error && config->auto_start_delay_ms > 3600000)
+            error = L"Auto-start delay must be at most 3600000 ms.";
         if (error) {
             asb_log(L"Error: %s", error);
             asb_alert(error);
@@ -3569,6 +3594,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     cfg.image_index = config->image_index ? config->image_index : 1;
     cfg.cpu_cores = config->cpu_cores;
     cfg.gpu_mode = config->gpu_mode;
+    cfg.gpu_share_percent = config->gpu_share_percent;
     if (config->gpu_id && config->gpu_id[0])
         wcscpy_s(cfg.gpu_id, ARRAYSIZE(cfg.gpu_id), find_gpu(config->gpu_id)->interface_path);
     cfg.network_mode = config->network_mode;
@@ -3703,6 +3729,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     if (is_template_create) {
         cfg.gpu_mode = GPU_NONE;
         cfg.gpu_id[0] = L'\0';
+        cfg.gpu_share_percent = 0;
         cfg.network_mode = NET_NONE;
     }
 
@@ -3761,6 +3788,10 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
+            inst->gpu_share_percent = cfg.gpu_share_percent;
+            inst->auto_start = !is_template_create && config->auto_start;
+            inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
+            inst->auto_start_delay_ms = config->auto_start_delay_ms;
             update_vm_gpu_name(inst);
             inst->network_mode = cfg.network_mode;
             inst->vlan_id = cfg.vlan_id;
@@ -3876,6 +3907,10 @@ build_failed:
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
+            inst->gpu_share_percent = cfg.gpu_share_percent;
+            inst->auto_start = !is_template_create && config->auto_start;
+            inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
+            inst->auto_start_delay_ms = config->auto_start_delay_ms;
             update_vm_gpu_name(inst);
             inst->network_mode = cfg.network_mode;
             inst->vlan_id = cfg.vlan_id;
@@ -4001,6 +4036,10 @@ build_failed:
     }
 
     update_vm_gpu_name(inst);
+    inst->gpu_share_percent = cfg.gpu_share_percent;
+    inst->auto_start = !is_template_create && config->auto_start;
+    inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
+    inst->auto_start_delay_ms = config->auto_start_delay_ms;
     wcscpy_s(inst->resources_iso_path, MAX_PATH, cfg.resources_iso_path);
     /* hcs_create_vm copies ssh_enabled onto the instance but not the deploy
        fields, so the from-template path sets them here (the ISO and Linux
@@ -4115,6 +4154,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.hdd_gb = inst->hdd_gb;
         args->config.cpu_cores = inst->cpu_cores;
         args->config.gpu_mode = inst->gpu_mode;
+        args->config.gpu_share_percent = inst->gpu_share_percent;
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
         args->config.vlan_id = inst->vlan_id;
@@ -4565,6 +4605,23 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
     return S_OK;
 }
 
+ASB_API HRESULT asb_vm_set_gpu_share(AsbVm vm, DWORD percent)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst)) return E_ACCESSDENIED;
+    if (percent > 100) return E_INVALIDARG;
+    DWORD previous = inst->gpu_share_percent;
+    inst->gpu_share_percent = percent;
+    if (!save_vm_list()) {
+        inst->gpu_share_percent = previous;
+        return E_FAIL;
+    }
+    notify_state(vm, inst->running, g_state_ud);
+    return S_OK;
+}
+
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode)
 {
     return asb_vm_set_network_selection(vm, mode, NULL);
@@ -4617,6 +4674,51 @@ ASB_API HRESULT asb_vm_set_vlan(AsbVm vm, DWORD vlan_id)
         return E_FAIL;
     }
     notify_state(vm, inst->running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_auto_start(AsbVm vm, BOOL enabled)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    if (VM_AT(idx).is_template) return E_INVALIDARG;
+    BOOL previous = VM_AT(idx).auto_start;
+    VM_AT(idx).auto_start = enabled ? TRUE : FALSE;
+    if (!save_vm_list()) {
+        VM_AT(idx).auto_start = previous;
+        return E_FAIL;
+    }
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_auto_start_order(AsbVm vm, DWORD order)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    if (order > 1000000) return E_INVALIDARG;
+    DWORD previous = VM_AT(idx).auto_start_order;
+    VM_AT(idx).auto_start_order = order ? order : 100;
+    if (!save_vm_list()) {
+        VM_AT(idx).auto_start_order = previous;
+        return E_FAIL;
+    }
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_auto_start_delay(AsbVm vm, DWORD delay_ms)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    if (delay_ms > 3600000) return E_INVALIDARG;
+    DWORD previous = VM_AT(idx).auto_start_delay_ms;
+    VM_AT(idx).auto_start_delay_ms = delay_ms;
+    if (!save_vm_list()) {
+        VM_AT(idx).auto_start_delay_ms = previous;
+        return E_FAIL;
+    }
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
     return S_OK;
 }
 

@@ -23,6 +23,7 @@ Windows features:
 - Provision and boot with / without internet
 - Supports running Claude Cowork and Docker inside the VM thanks to Nested Virtualization Support
 - Local API, MCP server, and Python SDK
+- Native Windows service with VM auto-start and graceful host shutdown
 
 Mac features:
 - macOS or Windows 11 ARM VM support

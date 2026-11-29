@@ -39,6 +39,7 @@ typedef struct {
     DWORD   cpu_cores;
     int     gpu_mode;
     wchar_t gpu_id[512];
+    DWORD   gpu_share_percent;    /* external scheduling hint; HCS still uses 0xffff */
     int     network_mode;         /* NET_NONE, NET_NAT, NET_EXTERNAL, or NET_INTERNAL */
     DWORD   vlan_id;              /* External trunk VLAN (0 = untagged) */
     wchar_t mac_address[18];
@@ -66,6 +67,7 @@ typedef struct {
     int         gpu_mode;
     wchar_t     gpu_name[256];
     wchar_t     gpu_id[512];
+    DWORD       gpu_share_percent;
     int         network_mode;
     wchar_t     net_adapter[256];     /* Adapter name or switch target for External network */
     DWORD       vlan_id;              /* External trunk VLAN (0 = untagged) */
@@ -84,6 +86,9 @@ typedef struct {
     volatile LONG sas_supported;
     BOOL        idd_ready;        /* TRUE once the agent reports the display driver is up (idd_status:ok) */
     BOOL        is_template;     /* TRUE = template VM (sysprep after install) */
+    BOOL        auto_start;      /* TRUE = host lifecycle starts this VM */
+    DWORD       auto_start_order;
+    DWORD       auto_start_delay_ms;
     BOOL        install_complete; /* TRUE after guest agent first comes online */
     BOOL        test_mode;       /* TRUE = no Secure Boot (for test-signed drivers) */
     BOOL        building_vhdx;   /* TRUE during iso-patch VHDX creation */

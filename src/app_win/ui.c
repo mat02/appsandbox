@@ -256,6 +256,7 @@ static void build_host_info_json(JsonBuilder *jb)
     GpuList *gpu_list = asb_gpu_list();
     DWORD host_cores, host_ram_mb;
     DWORD vm_cores = 0, vm_ram_mb = 0, vm_hdd_gb = 0;
+    DWORD allocated_cores = 0, allocated_ram_mb = 0, gpu_share_total = 0;
     wchar_t base_dir[MAX_PATH];
     int free_gb;
     int i, count = asb_vm_count();
@@ -267,8 +268,12 @@ static void build_host_info_json(JsonBuilder *jb)
 
     for (i = 0; i < count; i++) {
         VmInstance *v = asb_vm_instance(asb_vm_get(i));
-        if (v && v->running) { vm_cores += v->cpu_cores; vm_ram_mb += v->ram_mb; }
-        if (v) vm_hdd_gb += v->hdd_gb;
+        if (!v) continue;
+        allocated_cores += v->cpu_cores;
+        allocated_ram_mb += v->ram_mb;
+        gpu_share_total += v->gpu_share_percent;
+        if (v->running) { vm_cores += v->cpu_cores; vm_ram_mb += v->ram_mb; }
+        vm_hdd_gb += v->hdd_gb;
     }
 
     asb_default_disk_directory(base_dir, MAX_PATH);
@@ -278,6 +283,9 @@ static void build_host_info_json(JsonBuilder *jb)
     jb_int(jb, L"hostRamMb", (int)host_ram_mb);
     jb_int(jb, L"vmCores", (int)vm_cores);
     jb_int(jb, L"vmRamMb", (int)vm_ram_mb);
+    jb_int(jb, L"allocatedCpuCores", (int)allocated_cores);
+    jb_int(jb, L"allocatedRamMb", (int)allocated_ram_mb);
+    jb_int(jb, L"gpuShareTotal", (int)gpu_share_total);
     jb_int(jb, L"freeGb", free_gb);
     jb_int(jb, L"vmHddGb", (int)vm_hdd_gb);
     jb_string(jb, L"defaultDiskDirectory", base_dir);
@@ -345,11 +353,16 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
     jb_int(jb, L"gpuMode", v->gpu_mode);
+    jb_int(jb, L"gpuSharePercent", (int)v->gpu_share_percent);
     jb_string(jb, L"gpuId", v->gpu_id);
     jb_string(jb, L"gpuName", v->gpu_name);
+    jb_string(jb, L"macAddress", v->mac_address);
     jb_int(jb, L"networkMode", v->network_mode);
     jb_string(jb, L"netAdapter", v->net_adapter);
     jb_int(jb, L"vlanId", (int)v->vlan_id);
+    jb_bool(jb, L"autoStart", v->auto_start);
+    jb_int(jb, L"autoStartOrder", (int)v->auto_start_order);
+    jb_int(jb, L"autoStartDelayMs", (int)v->auto_start_delay_ms);
     jb_bool(jb, L"isTemplate", v->is_template);
     if (v->is_template) {
         wchar_t template_id[ASB_TEMPLATE_ID_TEXT_SIZE];
@@ -1176,6 +1189,14 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_get_int(json, L"ramMb", &val)) cfg.ram_mb = (DWORD)val;
         if (json_get_int(json, L"cpuCores", &val)) cfg.cpu_cores = (DWORD)val;
         if (json_get_int(json, L"gpuMode", &val)) cfg.gpu_mode = val;
+        if (json_get_int(json, L"gpuSharePercent", &val)) {
+            if (val < 0 || val > 100) {
+                SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                ui_show_alert(L"GPU share must be between 0 and 100 percent.");
+                return;
+            }
+            cfg.gpu_share_percent = (DWORD)val;
+        }
         if (json_get_int(json, L"networkMode", &val)) cfg.network_mode = val;
         if (json_get_int(json, L"vlanId", &val)) {
             if (val < 0 || val > 4094) {
@@ -1196,6 +1217,23 @@ static void handle_webview2_message(const wchar_t *json)
         json_get_bool(json, L"testMode", &cfg.test_mode);
         json_get_bool(json, L"sshEnabled", &cfg.ssh_enabled);
         json_get_bool(json, L"sshDeployKey", &cfg.ssh_deploy_key);
+        json_get_bool(json, L"autoStart", &cfg.auto_start);
+        if (json_get_int(json, L"autoStartOrder", &val)) {
+            if (val < 0 || val > 1000000) {
+                SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                ui_show_alert(L"Auto-start order must be between 0 and 1000000.");
+                return;
+            }
+            cfg.auto_start_order = (DWORD)val;
+        }
+        if (json_get_int(json, L"autoStartDelayMs", &val)) {
+            if (val < 0 || val > 3600000) {
+                SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                ui_show_alert(L"Auto-start delay must be between 0 and 3600000 ms.");
+                return;
+            }
+            cfg.auto_start_delay_ms = (DWORD)val;
+        }
 
         {
             const wchar_t *error = asb_validate_gpu_selection(cfg.gpu_mode, cfg.gpu_id);
@@ -1307,6 +1345,9 @@ static void handle_webview2_message(const wchar_t *json)
             send_vm_list();
             ui_log(L"VM deleted.");
         }
+    } else if (wcscmp(action, L"rescanTemplates") == 0) {
+        asb_template_rescan();
+        send_templates();
     } else if (wcscmp(action, L"deleteTemplate") == 0) {
         wchar_t tpl_name[256] = { 0 };
         wchar_t template_id_text[ASB_TEMPLATE_ID_TEXT_SIZE]={0};
@@ -1378,10 +1419,27 @@ static void handle_webview2_message(const wchar_t *json)
                         if (FAILED(hr)) error = L"Could not select the network adapter or switch.";
                     }
                 }
+                else if (wcscmp(field, L"gpuSharePercent") == 0) {
+                    int share = _wtoi(value);
+                    if (share < 0 || share > 100) error = L"GPU share must be between 0 and 100 percent.";
+                    else hr = asb_vm_set_gpu_share(vm, (DWORD)share);
+                }
                 else if (wcscmp(field, L"vlanId") == 0) {
                     int vlan = _wtoi(value);
                     if (vlan < 0 || vlan > 4094) error = L"VLAN ID must be between 0 and 4094.";
                     else hr = asb_vm_set_vlan(vm, (DWORD)vlan);
+                }
+                else if (wcscmp(field, L"autoStart") == 0)
+                    hr = asb_vm_set_auto_start(vm, (_wcsicmp(value, L"true") == 0 || _wtoi(value) != 0));
+                else if (wcscmp(field, L"autoStartOrder") == 0) {
+                    int order = _wtoi(value);
+                    if (order < 0 || order > 1000000) error = L"Auto-start order must be between 0 and 1000000.";
+                    else hr = asb_vm_set_auto_start_order(vm, (DWORD)order);
+                }
+                else if (wcscmp(field, L"autoStartDelayMs") == 0) {
+                    int delay = _wtoi(value);
+                    if (delay < 0 || delay > 3600000) error = L"Auto-start delay must be between 0 and 3600000 ms.";
+                    else hr = asb_vm_set_auto_start_delay(vm, (DWORD)delay);
                 }
                 if (FAILED(hr) && !error) error = L"VM configuration could not be updated.";
             }
