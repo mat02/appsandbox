@@ -194,7 +194,8 @@ A VM status object contains:
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
-hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName
+hddGb, cpuCores, gpuMode, networkMode, netAdapter, vlanId, displayOpen,
+gpuId, gpuName
 ```
 
 Both hosts derive `state` using the same order:
@@ -264,7 +265,8 @@ Paths refer to files and directories on the host running AppSandbox.
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
 | `gpuId` | Select a GPU from `host()["gpus"]` on Windows hosts. |
 | `networkMode` | Defaults to `1` NAT. Supported values are listed in `capabilities.networkModes`. |
-| `netAdapter` | Host network adapter name for External mode on Windows hosts. |
+| `netAdapter` | Windows External networking adapter name or the `netAdapter` value of an existing switch from `host_status`. Use an empty string for automatic adapter selection. |
+| `vlanId` | Windows External network only: 802.1Q VLAN ID (0–4094) applied to the VM's HNS endpoint when attached to a trunk switch. Omitted or `0` leaves the endpoint untagged. |
 | `adminUser` | Required guest account name. Ubuntu: at most 32 characters, starts with `[a-z_]`, then `[a-z0-9_-]`. Windows: at most 20 characters, subject to Windows account-name rules; for a VM, the account name must differ from its VM name. Native macOS: at most 63 UTF-8 bytes, no spaces or reserved names. |
 | `adminPass` | Required, nonempty guest account password. Ubuntu: at least 6 characters and at most 255 UTF-8 bytes. Windows: at most 127 UTF-16 code units. Native macOS: at least 4 characters and at most 127 UTF-8 bytes. |
 | `testMode` | Windows 11 guests only. Disable Secure Boot and enable Windows test-signing. |
@@ -302,10 +304,10 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 `vmHddGb`, `defaultDiskDirectory`, and `gpus`. GPU entries contain `id`,
 `name`, and `location`; macOS returns an empty GPU-selection list.
 
-`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, and `networkMode`.
-The VM must be stopped and its configuration unlocked. Names are fixed at
-creation. Query failures raise exceptions; action failures are returned in
-the `(status, body)` result.
+`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `networkMode`,
+`netAdapter`, and `vlanId`. The VM must be stopped and its configuration
+unlocked. Names are fixed at creation. Query failures raise exceptions;
+action failures are returned in the `(status, body)` result.
 
 ## Templates, snapshots, and branches
 

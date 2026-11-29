@@ -60,6 +60,7 @@ typedef struct {
     int    gpu_mode;               /* ASB_GPU_NONE or ASB_GPU_DEFAULT */
     int    network_mode;           /* ASB_NET_NONE / NAT / EXTERNAL / INTERNAL */
     const wchar_t *net_adapter;    /* for external mode, or NULL for auto */
+    DWORD  vlan_id;                /* External trunk VLAN (0 = untagged) */
     const wchar_t *username;
     const wchar_t *password;
     BOOL   test_mode;              /* TRUE = disable Secure Boot (test-signed drivers) */
@@ -208,6 +209,7 @@ ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
 ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
+ASB_API HRESULT asb_vm_set_vlan(AsbVm vm, DWORD vlan_id);
 
 /* ---- Snapshots ---- */
 

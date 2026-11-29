@@ -289,7 +289,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,\"networkMode\":%d,"
-        "\"displayOpen\":%s,\"gpuId\":",
+        "\"vlanId\":%lu,\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
         v->install_complete ? "true" : "false", v->building_vhdx ? "true" : "false",
@@ -297,7 +297,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
-        v->gpu_mode, v->network_mode,
+        v->gpu_mode, v->network_mode, (unsigned long)v->vlan_id,
         display_is_open(v->unique_id) ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
@@ -1485,6 +1485,15 @@ static int handle_request(PHTTP_REQUEST req)
                 }
                 cfg.image_index = (DWORD)iv;
             }
+            if (api_json_get_int(body, L"vlanId", &iv)) {
+                if (iv < 0 || iv > 4094) {
+                    SecureZeroMemory(pass, sizeof(pass));
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "vlanId must be between 0 and 4094");
+                    return 0;
+                }
+                cfg.vlan_id = (DWORD)iv;
+            }
             if (api_json_get_bool(body, L"testMode", &bv)) cfg.test_mode = bv;
             if (api_json_get_bool(body, L"sshEnabled", &bv)) cfg.ssh_enabled = bv;
             if (api_json_get_bool(body, L"sshDeployKey", &bv)) cfg.ssh_deploy_key = bv;
@@ -1609,8 +1618,9 @@ static int handle_request(PHTTP_REQUEST req)
                 const wchar_t *body=request_body();
                 wchar_t gpu_id[512] = {0};
                 wchar_t adapter[256];
-                int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
-                BOOL has_gpu, has_adapter, has_network_mode;
+                int iv, hdd_gb = 0, vlan_id = 0, gpu_mode = GPU_DEFAULT,
+                    network_mode = inst->network_mode;
+                BOOL has_gpu, has_adapter, has_network_mode, has_vlan;
                 HRESULT hr = S_OK;
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
@@ -1655,6 +1665,12 @@ static int handle_request(PHTTP_REQUEST req)
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be a positive whole number.");return 0;
                 }
                 has_adapter = api_json_has_key(body, L"netAdapter");
+                has_vlan = api_json_get_int(body, L"vlanId", &vlan_id);
+                if (has_vlan && (vlan_id < 0 || vlan_id > 4094)) {
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "vlanId must be between 0 and 4094");
+                    return 0;
+                }
                 has_network_mode = api_json_get_int(body, L"networkMode", &network_mode);
                 if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
                     (has_network_mode && (network_mode < NET_NONE || network_mode > NET_INTERNAL))) {
@@ -1687,6 +1703,8 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                 }
+                if (SUCCEEDED(hr) && has_vlan)
+                    hr = asb_vm_set_vlan(vm, (DWORD)vlan_id);
                 if (api_json_get_int(body, L"ramMb", &iv))
                     hr = asb_vm_set_ram(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))

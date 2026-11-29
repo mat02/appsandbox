@@ -349,6 +349,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_string(jb, L"gpuName", v->gpu_name);
     jb_int(jb, L"networkMode", v->network_mode);
     jb_string(jb, L"netAdapter", v->net_adapter);
+    jb_int(jb, L"vlanId", (int)v->vlan_id);
     jb_bool(jb, L"isTemplate", v->is_template);
     if (v->is_template) {
         wchar_t template_id[ASB_TEMPLATE_ID_TEXT_SIZE];
@@ -1176,6 +1177,14 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_get_int(json, L"cpuCores", &val)) cfg.cpu_cores = (DWORD)val;
         if (json_get_int(json, L"gpuMode", &val)) cfg.gpu_mode = val;
         if (json_get_int(json, L"networkMode", &val)) cfg.network_mode = val;
+        if (json_get_int(json, L"vlanId", &val)) {
+            if (val < 0 || val > 4094) {
+                SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                ui_show_alert(L"VLAN ID must be between 0 and 4094.");
+                return;
+            }
+            cfg.vlan_id = (DWORD)val;
+        }
         if (json_get_int(json, L"imageIndex", &val)) {
             if (val < 1) {
                 SecureZeroMemory(pass_buf, sizeof(pass_buf));
@@ -1368,6 +1377,11 @@ static void handle_webview2_message(const wchar_t *json)
                         hr = asb_vm_set_network_selection(vm, _wtoi(value), has_adapter ? adapter : NULL);
                         if (FAILED(hr)) error = L"Could not select the network adapter or switch.";
                     }
+                }
+                else if (wcscmp(field, L"vlanId") == 0) {
+                    int vlan = _wtoi(value);
+                    if (vlan < 0 || vlan > 4094) error = L"VLAN ID must be between 0 and 4094.";
+                    else hr = asb_vm_set_vlan(vm, (DWORD)vlan);
                 }
                 if (FAILED(hr) && !error) error = L"VM configuration could not be updated.";
             }

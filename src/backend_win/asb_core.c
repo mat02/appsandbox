@@ -722,6 +722,39 @@ done:
     return error;
 }
 
+static BOOL looks_like_bare_guid(const wchar_t *text)
+{
+    size_t i, length = wcslen(text);
+    if (length == 38 && text[0] == L'{' && text[37] == L'}') {
+        text++;
+        length = 36;
+    }
+    if (length != 36) return FALSE;
+    for (i = 0; i < 36; i++) {
+        wchar_t c = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != L'-') return FALSE;
+        } else if (!((c >= L'0' && c <= L'9') ||
+                     (c >= L'a' && c <= L'f') ||
+                     (c >= L'A' && c <= L'F'))) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Older local builds stored the HNS switch GUID without the "switch:"
+   prefix; upstream stores it as a switch target. Normalize on load and edit
+   so existing VMs keep their external network after the upgrade. */
+static void normalize_net_adapter_value(wchar_t *adapter, size_t capacity)
+{
+    wchar_t target[64];
+    if (!adapter || !adapter[0] || !_wcsnicmp(adapter, L"switch:", 7)) return;
+    if (!looks_like_bare_guid(adapter)) return;
+    swprintf_s(target, ARRAYSIZE(target), L"switch:%s", adapter);
+    wcscpy_s(adapter, capacity, target);
+}
+
 static BOOL save_vm_list(void)
 {
     if (g_config_load_failed) return FALSE;
@@ -782,6 +815,8 @@ static BOOL save_vm_list(void)
         if (VM_AT(i).gpu_id[0])
             fwprintf(f, L"GpuId=%s\n", VM_AT(i).gpu_id);
         fwprintf(f, L"NetworkMode=%d\n", VM_AT(i).network_mode);
+        if (VM_AT(i).vlan_id)
+            fwprintf(f, L"VlanId=%lu\n", VM_AT(i).vlan_id);
         if (VM_AT(i).net_adapter[0] != L'\0')
             fwprintf(f, L"NetAdapter=%s\n", VM_AT(i).net_adapter);
         if (VM_AT(i).mac_address[0])
@@ -972,8 +1007,12 @@ static void load_vm_list(void)
             { /* ignored - backwards compat */ }
         else if (wcsncmp(line, L"NetworkMode=", 12) == 0)
             vm->network_mode = _wtoi(line + 12);
-        else if (wcsncmp(line, L"NetAdapter=", 11) == 0)
+        else if (wcsncmp(line, L"VlanId=", 7) == 0)
+            vm->vlan_id = (DWORD)_wtoi(line + 7);
+        else if (wcsncmp(line, L"NetAdapter=", 11) == 0) {
             wcscpy_s(vm->net_adapter, 256, line + 11);
+            normalize_net_adapter_value(vm->net_adapter, ARRAYSIZE(vm->net_adapter));
+        }
         else if (wcsncmp(line, L"MacAddress=", 11) == 0)
             wcsncpy_s(vm->mac_address, ARRAYSIZE(vm->mac_address), line + 11, _TRUNCATE);
         else if (wcsncmp(line, L"ResourcesIso=", 13) == 0)
@@ -1356,14 +1395,15 @@ static BOOL allocate_nat_ip(VmInstance *vm)
 static HRESULT try_endpoint_with_retry(const GUID *net_id, GUID *ep_id,
                                        wchar_t *ep_guid_str, size_t str_len,
                                        char *nat_ip, size_t nat_ip_size,
-                                       BOOL is_nat, const wchar_t *mac_address)
+                                       BOOL is_nat, DWORD vlan_id,
+                                       const wchar_t *mac_address)
 {
     HRESULT hr;
     int retry;
 
     hr = hcn_create_endpoint(net_id, ep_id, ep_guid_str, str_len,
                               (is_nat && nat_ip && nat_ip[0]) ? nat_ip : NULL,
-                              mac_address);
+                              mac_address, vlan_id);
     if (SUCCEEDED(hr) || !is_nat || !nat_ip || !nat_ip[0]) return hr;
 
     asb_log(L"Endpoint failed for %S, trying next IP...", nat_ip);
@@ -1373,7 +1413,7 @@ static HRESULT try_endpoint_with_retry(const GUID *net_id, GUID *ep_id,
         sprintf_s(nat_ip, nat_ip_size, "%d.%d.%d.%d", a, b, c, d + 1);
         asb_log(L"Retrying with %S...", nat_ip);
         hr = hcn_create_endpoint(net_id, ep_id, ep_guid_str, str_len, nat_ip,
-                                  mac_address);
+                                  mac_address, vlan_id);
         if (SUCCEEDED(hr)) return hr;
     }
     return hr;
@@ -1402,7 +1442,7 @@ static HRESULT connect_vm_network(VmInstance *vm, VmConfig *config,
     if (SUCCEEDED(hr)) {
         hr = try_endpoint_with_retry(network_id, endpoint_id, endpoint_guid, 64,
                                     vm->nat_ip, sizeof(vm->nat_ip), mode == NET_NAT,
-                                    config->mac_address);
+                                    config->vlan_id, config->mac_address);
         if (SUCCEEDED(hr)) {
             if (mode == NET_NAT) save_vm_list();
             return hr;
@@ -3532,6 +3572,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     if (config->gpu_id && config->gpu_id[0])
         wcscpy_s(cfg.gpu_id, ARRAYSIZE(cfg.gpu_id), find_gpu(config->gpu_id)->interface_path);
     cfg.network_mode = config->network_mode;
+    cfg.vlan_id = config->vlan_id;
     cfg.test_mode = config->test_mode;
     cfg.ssh_enabled = config->ssh_enabled;
     /* Key deploy needs SSH; prepare the AppSandbox keypair now so the build path
@@ -3653,8 +3694,10 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
 
     /* Net adapter */
     if (config->net_adapter && config->net_adapter[0] != L'\0' &&
-        wcscmp(config->net_adapter, L"(Auto)") != 0)
+        wcscmp(config->net_adapter, L"(Auto)") != 0) {
         wcscpy_s(inst->net_adapter, 256, config->net_adapter);
+        normalize_net_adapter_value(inst->net_adapter, ARRAYSIZE(inst->net_adapter));
+    }
 
     /* Template flag */
     if (is_template_create) {
@@ -3720,6 +3763,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
             update_vm_gpu_name(inst);
             inst->network_mode = cfg.network_mode;
+            inst->vlan_id = cfg.vlan_id;
             inst->is_template = is_template_create;
             inst->test_mode = cfg.test_mode;
             wcscpy_s(inst->admin_user, 128, cfg.admin_user);
@@ -3834,6 +3878,7 @@ build_failed:
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
             update_vm_gpu_name(inst);
             inst->network_mode = cfg.network_mode;
+            inst->vlan_id = cfg.vlan_id;
             inst->is_template = FALSE;
             inst->test_mode = cfg.test_mode;
             wcscpy_s(inst->admin_user, 128, cfg.admin_user);
@@ -4072,6 +4117,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.gpu_mode = inst->gpu_mode;
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
+        args->config.vlan_id = inst->vlan_id;
         wcscpy_s(args->config.mac_address, ARRAYSIZE(args->config.mac_address), inst->mac_address);
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
@@ -4533,17 +4579,41 @@ ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *
     if (mode < NET_NONE || mode > NET_INTERNAL || (adapter && mode != NET_EXTERNAL)) return E_INVALIDARG;
     int previous_mode = inst->network_mode;
     wchar_t previous_adapter[ARRAYSIZE(inst->net_adapter)];
+    wchar_t normalized_adapter[ARRAYSIZE(inst->net_adapter)];
+    const wchar_t *effective_adapter = adapter;
     if (adapter) {
+        wcscpy_s(normalized_adapter, ARRAYSIZE(normalized_adapter), adapter);
+        normalize_net_adapter_value(normalized_adapter, ARRAYSIZE(normalized_adapter));
+        effective_adapter = normalized_adapter;
+    }
+    if (effective_adapter) {
         wcscpy_s(previous_adapter, ARRAYSIZE(previous_adapter), inst->net_adapter);
-        HRESULT hr = validate_network_selection(adapter);
+        HRESULT hr = validate_network_selection(effective_adapter);
         if (FAILED(hr)) return hr;
         wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter),
-                 wcscmp(adapter, L"(Auto)") ? adapter : L"");
+                 wcscmp(effective_adapter, L"(Auto)") ? effective_adapter : L"");
     }
     inst->network_mode = mode;
     if (!save_vm_list()) {
         inst->network_mode = previous_mode;
-        if (adapter) wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter), previous_adapter);
+        if (effective_adapter) wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter), previous_adapter);
+        return E_FAIL;
+    }
+    notify_state(vm, inst->running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_vlan(AsbVm vm, DWORD vlan_id)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst)) return E_ACCESSDENIED;
+    if (vlan_id > 4094) return E_INVALIDARG;
+    DWORD previous = inst->vlan_id;
+    inst->vlan_id = vlan_id;
+    if (!save_vm_list()) {
+        inst->vlan_id = previous;
         return E_FAIL;
     }
     notify_state(vm, inst->running, g_state_ud);

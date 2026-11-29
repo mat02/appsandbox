@@ -596,6 +596,11 @@ function createValidationError(isTemplate) {
         var input = document.getElementById(numericFields[i][0]);
         if (input.value === '' || !input.validity.valid) return numericFields[i][1];
     }
+    if (!hostBridge.isMac && Number(document.getElementById('net-mode').value) === 2) {
+        var vlanInput = document.getElementById('vlan-id');
+        if (vlanInput.value === '' || !vlanInput.validity.valid)
+            return 'VLAN ID must be a whole number between 0 and 4094.';
+    }
 
     var path = selectedDiskDirectory();
     var diskKnown = diskSpaceInfo && diskSpaceInfo.path === path;
@@ -688,6 +693,12 @@ function updateNetworkSelector(prefix) {
     document.getElementById(prefix + 'net-adapter').style.display = show;
     var label = document.getElementById(prefix + 'net-adapter-label');
     if (label) label.style.display = show;
+    var vlan = document.getElementById(prefix + 'vlan-id');
+    var vlanLabel = document.getElementById(prefix + 'vlan-label');
+    var vlanInfo = document.getElementById(prefix + 'vlan-info');
+    if (vlan) vlan.style.display = show;
+    if (vlanLabel) vlanLabel.style.display = show;
+    if (vlanInfo) vlanInfo.style.display = show;
     return show === '';
 }
 
@@ -705,6 +716,8 @@ function gatherConfig() {
        Linux-version dropdown is dormant (see applyOsTypeUI). */
     var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
     var imageIndex = document.getElementById('image-index').valueAsNumber;
+    var netMode = hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value);
+    var vlanId = document.getElementById('vlan-id').valueAsNumber;
     return {
         name:        document.getElementById('vm-name').value.trim(),
         osType:      osType,
@@ -722,8 +735,10 @@ function gatherConfig() {
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
         gpuId:       gpu.gpuId,
-        networkMode: hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value),
+        networkMode: netMode,
         netAdapter:  hostBridge.isMac ? '' : document.getElementById('net-adapter').value,
+        vlanId:      (netMode === 2 && Number.isInteger(vlanId) && vlanId >= 0 && vlanId <= 4094)
+            ? vlanId : undefined,
         adminUser:   document.getElementById('admin-user').value.trim(),
         adminPass:   document.getElementById('admin-pass').value,
         adminConfirm: document.getElementById('admin-confirm').value,
@@ -745,6 +760,7 @@ function onSshToggle() {
 function clearCreateForm() {
     document.getElementById('image-path').value = '';
     document.getElementById('image-index').value = 1;
+    document.getElementById('vlan-id').value = 0;
     selectTemplate('', templateDefaultLabel());
     updateCreateButtons();
 }
@@ -887,6 +903,7 @@ function openCreateModal() {
     document.getElementById('vm-name').value = 'MyAppSandbox';
     document.getElementById('image-path').value = '';
     document.getElementById('image-index').value = 1;
+    document.getElementById('vlan-id').value = 0;
     document.getElementById('disk-directory').value = (lastHostInfo && lastHostInfo.defaultDiskDirectory) || '';
     revalidateDiskDirectory();
     selectTemplate('', templateDefaultLabel());
@@ -1300,6 +1317,7 @@ function openEditVmModal(idx) {
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
     setEditAdapter(vm.netAdapter);
+    document.getElementById('edit-vlan-id').value = vm.vlanId || 0;
     onNetModeChange('edit-');
     updateEditVmModal();
     document.getElementById('edit-vm-overlay').classList.add('active');
@@ -1333,6 +1351,7 @@ function editVmValues() {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
+        values.vlanId = document.getElementById('edit-vlan-id').valueAsNumber;
     }
     return values;
 }
@@ -1346,6 +1365,9 @@ function editVmValidationError(values) {
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    if (!hostBridge.isMac && values.networkMode === 2 &&
+        (!Number.isInteger(values.vlanId) || values.vlanId < 0 || values.vlanId > 4094))
+        return 'VLAN ID must be a whole number between 0 and 4094.';
     return '';
 }
 
@@ -1361,6 +1383,7 @@ function updateEditVmModal() {
     disk.min = vm.hddGb;
     if (!hostBridge.isMac) {
         fields.networkMode = 'edit-net-mode';
+        fields.vlanId = 'edit-vlan-id';
         if (vm.netAdapter !== editVmState.initial.netAdapter) {
             if (values.netAdapter === (editVmState.initial.netAdapter || '')) {
                 editVmState.netAdapter = vm.netAdapter || '';
@@ -1424,6 +1447,8 @@ async function saveEditVm() {
     var values = editVmValues();
     var edits = [];
     var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
+    var vlanChanged = values.networkMode === 2 &&
+        values.vlanId !== (draft.initial.vlanId || 0);
     if (values.ramMb !== draft.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
     if (!hostBridge.isMac && (values.networkMode !== draft.initial.networkMode ||
         (values.networkMode === 2 && adapterChanged))) {
@@ -1433,6 +1458,8 @@ async function saveEditVm() {
             netAdapter: values.networkMode === 2 ? netAdapter : undefined
         });
     }
+    if (!hostBridge.isMac && vlanChanged)
+        edits.push({ field: 'vlanId', value: String(values.vlanId) });
     ['ramMb', 'cpuCores'].forEach(function(field) {
         if (values[field] !== draft.initial[field] && values[field] !== vm[field])
             edits.push({ field: field, value: String(values[field]) });
