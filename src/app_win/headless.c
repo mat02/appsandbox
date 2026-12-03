@@ -2,6 +2,7 @@
 
 #define _CRT_RAND_S
 #include <winsock2.h>   /* before windows.h: guards out the winsock.h that http.h clashes with */
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -25,6 +26,7 @@
 #include "headless_vm.h"
 #include "headless_ssh.h"
 #include "vm_lifecycle.h"
+#include "ui_auth.h"
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <string.h>
@@ -39,6 +41,7 @@
 #pragma comment(lib,"crypt32.lib")
 #pragma comment(lib, "httpapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 #define ASB_API_VERSION  "v1"
 /* Product version derives from Directory.Build.props (the single source of truth):
@@ -174,6 +177,10 @@ static void api_event(const CoreVmEvent *event, void *context)
     switch (event->type) {
     case CORE_VM_EVENT_LOG:
         hlog(L"%S", event->str_value ? event->str_value : "");
+        pos = sprintf_s(ev, sizeof(ev), "{\"event\":\"log\",\"message\":");
+        pos = append_json_str(ev, sizeof(ev), pos, event->str_value ? event->str_value : "");
+        sprintf_s(ev + pos, sizeof(ev) - pos, "}");
+        broadcast_event(ev);
         break;
     case CORE_VM_EVENT_STATE_CHANGED:
     case CORE_VM_EVENT_PROGRESS:
@@ -298,6 +305,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos += sprintf_s(out + pos, cap - pos,
         ",\"state\":\"%s\",\"running\":%s,\"agentOnline\":%s,\"installComplete\":%s,"
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
+        "\"sshEnabled\":%s,\"sshDeployKey\":%s,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,"
         "\"gpuSharePercent\":%lu,\"networkMode\":%d,"
         "\"vlanId\":%lu,\"displayOpen\":%s,\"gpuId\":",
@@ -307,6 +315,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         v->vhdx_progress,
         (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state,   /* 4 = ready + key deployed */
         (unsigned long)v->ssh_port,
+        v->ssh_enabled ? "true" : "false", v->ssh_deploy_key ? "true" : "false",
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
         v->gpu_mode, (unsigned long)v->gpu_share_percent, v->network_mode,
         (unsigned long)v->vlan_id, display_is_open(v->unique_id) ? "true" : "false");
@@ -501,6 +510,52 @@ static void send_response(HTTP_REQUEST_ID reqId, USHORT status, const char *reas
 static void send_json(HTTP_REQUEST_ID id, USHORT status, const char *reason, const char *body)
 { send_response(id, status, reason, "application/json", body); }
 
+static BOOL request_is_https(PHTTP_REQUEST req)
+{
+    return req && req->CookedUrl.pFullUrl &&
+           _wcsnicmp(req->CookedUrl.pFullUrl, L"https://", 8) == 0;
+}
+
+static void send_login_response(PHTTP_REQUEST req, USHORT status, const char *reason,
+                                const char *body, const char *cookie)
+{
+    HTTP_RESPONSE resp;
+    HTTP_DATA_CHUNK chunk;
+    ULONG sent = 0;
+    HTTP_UNKNOWN_HEADER headers[1];
+    char cookie_header[256];
+    RtlZeroMemory(&resp, sizeof(resp));
+    RtlZeroMemory(headers, sizeof(headers));
+    resp.StatusCode = status;
+    resp.pReason = reason;
+    resp.ReasonLength = (USHORT)strlen(reason);
+    resp.Headers.KnownHeaders[HttpHeaderContentType].pRawValue = "application/json";
+    resp.Headers.KnownHeaders[HttpHeaderContentType].RawValueLength = 16;
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].pRawValue = "no-store";
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].RawValueLength = 8;
+    if (cookie && cookie[0]) {
+        if (request_is_https(req))
+            sprintf_s(cookie_header, sizeof(cookie_header), "%s; Secure", cookie);
+        else
+            strcpy_s(cookie_header, sizeof(cookie_header), cookie);
+        resp.Headers.KnownHeaders[HttpHeaderSetCookie].pRawValue = cookie_header;
+        resp.Headers.KnownHeaders[HttpHeaderSetCookie].RawValueLength = (USHORT)strlen(cookie_header);
+    }
+    headers[0].pName = "X-Content-Type-Options";
+    headers[0].NameLength = (USHORT)strlen(headers[0].pName);
+    headers[0].pRawValue = "nosniff";
+    headers[0].RawValueLength = 7;
+    resp.Headers.UnknownHeaderCount = 1;
+    resp.Headers.pUnknownHeaders = headers;
+    chunk.DataChunkType = HttpDataChunkFromMemory;
+    chunk.FromMemory.pBuffer = (PVOID)(body ? body : "{}");
+    chunk.FromMemory.BufferLength = (ULONG)strlen(body ? body : "{}");
+    resp.EntityChunkCount = 1;
+    resp.pEntityChunks = &chunk;
+    HttpSendHttpResponse(g_req_queue, req->RequestId, 0, &resp, NULL, &sent, NULL, 0, NULL, NULL);
+}
+
+
 static void send_err(HTTP_REQUEST_ID id, USHORT status, const char *reason, const char *code, const char *msg)
 {
     char *body=asb_api_error_json(code,msg);
@@ -578,17 +633,104 @@ static BOOL body_to_wide(PHTTP_REQUEST req, wchar_t *wout, int wcap)
     return asb_api_validate_request(method,path,wout);
 }
 
+static void request_client_ip(PHTTP_REQUEST req, char *out, size_t capacity)
+{
+    out[0] = 0;
+    if (!req || !req->Address.pRemoteAddress) {
+        strcpy_s(out, capacity, "unknown");
+        return;
+    }
+    if (req->Address.pRemoteAddress->sa_family == AF_INET) {
+        const SOCKADDR_IN *sin = (const SOCKADDR_IN *)req->Address.pRemoteAddress;
+        if (!InetNtopA(AF_INET, (PVOID)&sin->sin_addr, out, (DWORD)capacity))
+            strcpy_s(out, capacity, "unknown");
+    } else if (req->Address.pRemoteAddress->sa_family == AF_INET6) {
+        const SOCKADDR_IN6 *sin6 = (const SOCKADDR_IN6 *)req->Address.pRemoteAddress;
+        if (!InetNtopA(AF_INET6, (PVOID)&sin6->sin6_addr, out, (DWORD)capacity))
+            strcpy_s(out, capacity, "unknown");
+    } else {
+        strcpy_s(out, capacity, "unknown");
+    }
+}
+
+static const HTTP_UNKNOWN_HEADER *request_unknown_header(PHTTP_REQUEST req, const char *name)
+{
+    if (!req || !name) return NULL;
+    for (USHORT i = 0; i < req->Headers.UnknownHeaderCount; ++i) {
+        const HTTP_UNKNOWN_HEADER *header = &req->Headers.pUnknownHeaders[i];
+        if (header->NameLength == strlen(name) &&
+            _strnicmp(header->pName, name, header->NameLength) == 0)
+            return header;
+    }
+    return NULL;
+}
+
+static BOOL request_header_value(PHTTP_REQUEST req, const char *name, char *out, size_t capacity)
+{
+    const HTTP_UNKNOWN_HEADER *header = request_unknown_header(req, name);
+    if (!header || header->RawValueLength >= capacity) return FALSE;
+    memcpy(out, header->pRawValue, header->RawValueLength);
+    out[header->RawValueLength] = 0;
+    return TRUE;
+}
+
+static BOOL request_session_cookie(PHTTP_REQUEST req, char *out, size_t capacity)
+{
+    const HTTP_KNOWN_HEADER *header;
+    const char *cursor, *end;
+    out[0] = 0;
+    if (!req) return FALSE;
+    header = &req->Headers.KnownHeaders[HttpHeaderCookie];
+    if (!header->pRawValue || !header->RawValueLength) return FALSE;
+    cursor = header->pRawValue;
+    end = cursor + header->RawValueLength;
+    while (cursor < end) {
+        const char *segment_end = memchr(cursor, ';', (size_t)(end - cursor));
+        const char *value;
+        size_t length;
+        if (!segment_end) segment_end = end;
+        while (cursor < segment_end && (*cursor == ' ' || *cursor == '\t')) ++cursor;
+        if ((size_t)(segment_end - cursor) > 12 && _strnicmp(cursor, "asb_session=", 12) == 0) {
+            value = cursor + 12;
+            length = (size_t)(segment_end - value);
+            while (length && (value[length - 1] == ' ' || value[length - 1] == '\t')) --length;
+            if (length >= capacity) return FALSE;
+            memcpy(out, value, length);
+            out[length] = 0;
+            return TRUE;
+        }
+        cursor = segment_end < end ? segment_end + 1 : end;
+    }
+    return FALSE;
+}
+
+static BOOL request_needs_csrf(PHTTP_REQUEST req)
+{
+    return req && req->Verb != HttpVerbGET && req->Verb != HttpVerbHEAD;
+}
+
 static int auth_ok(PHTTP_REQUEST req)
 {
     const HTTP_KNOWN_HEADER *h = &req->Headers.KnownHeaders[HttpHeaderAuthorization];
-    char expect[64];
+    char expect[64], bearer[64];
+    char session[80], csrf[80], ip[64];
     sprintf_s(expect, sizeof(expect), "Bearer %s", g_token);
-    if (!h->pRawValue || h->RawValueLength == 0) return 0;
-    if (h->RawValueLength != (USHORT)strlen(expect)) return 0;
-    /* Case-sensitive: the token is lowercase hex; a case-insensitive compare
-       needlessly multiplies the accepted token space. */
-    return strncmp(h->pRawValue, expect, h->RawValueLength) == 0;
+    if (h->pRawValue && h->RawValueLength < sizeof(bearer)) {
+        memcpy(bearer, h->pRawValue, h->RawValueLength);
+        bearer[h->RawValueLength] = 0;
+        if (asb_ui_auth_token_equal(bearer, expect)) {
+            SecureZeroMemory(bearer, sizeof(bearer));
+            return 1;
+        }
+        SecureZeroMemory(bearer, sizeof(bearer));
+    }
+
+    if (!request_session_cookie(req, session, sizeof(session))) return 0;
+    if (!request_header_value(req, "X-ASB-CSRF", csrf, sizeof(csrf))) csrf[0] = 0;
+    request_client_ip(req, ip, sizeof(ip));
+    return asb_ui_auth_session_validate(session, ip, csrf, request_needs_csrf(req), NULL, 0);
 }
+
 
 static uint64_t mcp_event_cursor(void *context)
 {
@@ -1306,7 +1448,396 @@ static BOOL validate_body(const wchar_t *body)
     return asb_api_validate_body(body);
 }
 
-/* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
+/* ---- Browser UI: login, session, static assets ---- */
+
+static BOOL read_raw_body_wide(PHTTP_REQUEST req, wchar_t *out, int capacity)
+{
+    char body[ASB_API_BODY_MAX + 1];
+    int pos = 0;
+    out[0] = 0;
+    for (;;) {
+        ULONG bytes = 0;
+        ULONG r = HttpReceiveRequestEntityBody(g_req_queue, req->RequestId, 0,
+                    body + pos, (ULONG)(sizeof(body) - pos - 1), &bytes, NULL);
+        pos += (int)bytes;
+        if (r == ERROR_HANDLE_EOF) break;
+        if (r != NO_ERROR || !bytes) return FALSE;
+        if (pos >= ASB_API_BODY_MAX) {
+            char extra;
+            bytes = 0;
+            r = HttpReceiveRequestEntityBody(g_req_queue, req->RequestId, 0, &extra, 1, &bytes, NULL);
+            if (bytes || r != ERROR_HANDLE_EOF) return FALSE;
+            break;
+        }
+    }
+    body[pos] = 0;
+    if (memchr(body, 0, pos)) return FALSE;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body, -1, out, capacity)) {
+        out[0] = 0;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL wide_token_equal(const wchar_t *text)
+{
+    char utf8[1024];
+    int length;
+    BOOL equal;
+    if (!text || !text[0]) return FALSE;
+    length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1,
+                                 utf8, sizeof(utf8), NULL, NULL);
+    if (length <= 0) return FALSE;
+    equal = asb_ui_auth_token_equal(utf8, g_token);
+    SecureZeroMemory(utf8, sizeof(utf8));
+    return equal;
+}
+
+static void handle_ui_login(PHTTP_REQUEST req)
+{
+    wchar_t body[8192];
+    wchar_t password[512] = {0}, token[512] = {0};
+    char ip[64];
+    BOOL remember = FALSE, ok = FALSE;
+    char session_id[80], csrf[80], cookie[256], response[512];
+    DWORD max_age = 0;
+    request_client_ip(req, ip, sizeof(ip));
+    if (!asb_ui_auth_login_allowed(ip)) {
+        send_err(req->RequestId, 429, "Too Many Requests", "rate_limited",
+                 "Too many failed login attempts. Try again later.");
+        return;
+    }
+    if (!read_raw_body_wide(req, body, ARRAYSIZE(body))) {
+        send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "Invalid login request.");
+        return;
+    }
+    json_get_bool(body, L"remember", &remember);
+    if (json_get_string(body, L"password", password, ARRAYSIZE(password)) && password[0]) {
+        if (asb_ui_auth_configured() && asb_ui_auth_check_password(password))
+            ok = TRUE;
+        else if (wide_token_equal(password))
+            ok = TRUE;
+    }
+    if (!ok && json_get_string(body, L"token", token, ARRAYSIZE(token)) && token[0])
+        ok = wide_token_equal(token);
+    SecureZeroMemory(password, sizeof(password));
+    SecureZeroMemory(token, sizeof(token));
+    if (!ok) {
+        asb_ui_auth_login_failed(ip);
+        send_err(req->RequestId, 401, "Unauthorized", "unauthorized",
+                 "Invalid password or API token.");
+        return;
+    }
+    asb_ui_auth_login_succeeded(ip);
+    if (!asb_ui_auth_session_open(ip, remember, session_id, sizeof(session_id),
+                                  csrf, sizeof(csrf), &max_age)) {
+        send_err(req->RequestId, 500, "Internal Server Error", "session",
+                 "Could not create a browser session.");
+        return;
+    }
+    if (remember)
+        sprintf_s(cookie, sizeof(cookie),
+                  "asb_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%lu",
+                  session_id, (unsigned long)max_age);
+    else
+        sprintf_s(cookie, sizeof(cookie),
+                  "asb_session=%s; Path=/; HttpOnly; SameSite=Strict", session_id);
+    sprintf_s(response, sizeof(response),
+              "{\"ok\":true,\"csrf\":\"%s\",\"expiresIn\":%lu}",
+              csrf, (unsigned long)max_age);
+    send_login_response(req, 200, "OK", response, cookie);
+}
+
+static void handle_ui_logout(PHTTP_REQUEST req)
+{
+    char session[80];
+    if (request_session_cookie(req, session, sizeof(session)))
+        asb_ui_auth_session_close(session);
+    send_login_response(req, 200, "OK", "{\"ok\":true}",
+                        "asb_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+}
+
+static BOOL send_static_bytes(PHTTP_REQUEST req, const BYTE *bytes, size_t length,
+                              const char *content_type, BOOL head_only)
+{
+    HTTP_RESPONSE resp;
+    HTTP_DATA_CHUNK chunk;
+    HTTP_UNKNOWN_HEADER headers[5];
+    ULONG sent = 0;
+    char length_text[32];
+    static const char *csp =
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    RtlZeroMemory(&resp, sizeof(resp));
+    RtlZeroMemory(headers, sizeof(headers));
+    resp.StatusCode = 200;
+    resp.pReason = "OK";
+    resp.ReasonLength = 2;
+    resp.Headers.KnownHeaders[HttpHeaderContentType].pRawValue = content_type;
+    resp.Headers.KnownHeaders[HttpHeaderContentType].RawValueLength = (USHORT)strlen(content_type);
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].pRawValue = "no-store";
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].RawValueLength = 8;
+    sprintf_s(length_text, sizeof(length_text), "%llu", (unsigned long long)length);
+    resp.Headers.KnownHeaders[HttpHeaderContentLength].pRawValue = length_text;
+    resp.Headers.KnownHeaders[HttpHeaderContentLength].RawValueLength = (USHORT)strlen(length_text);
+    headers[0].pName = "Content-Security-Policy"; headers[0].NameLength = 23;
+    headers[0].pRawValue = csp; headers[0].RawValueLength = (USHORT)strlen(csp);
+    headers[1].pName = "X-Content-Type-Options"; headers[1].NameLength = 22;
+    headers[1].pRawValue = "nosniff"; headers[1].RawValueLength = 7;
+    headers[2].pName = "Referrer-Policy"; headers[2].NameLength = 15;
+    headers[2].pRawValue = "no-referrer"; headers[2].RawValueLength = 11;
+    headers[3].pName = "X-Frame-Options"; headers[3].NameLength = 15;
+    headers[3].pRawValue = "DENY"; headers[3].RawValueLength = 4;
+    headers[4].pName = "Cross-Origin-Opener-Policy"; headers[4].NameLength = 26;
+    headers[4].pRawValue = "same-origin"; headers[4].RawValueLength = 11;
+    resp.Headers.UnknownHeaderCount = 5;
+    resp.Headers.pUnknownHeaders = headers;
+    if (!head_only) {
+        chunk.DataChunkType = HttpDataChunkFromMemory;
+        chunk.FromMemory.pBuffer = (PVOID)bytes;
+        chunk.FromMemory.BufferLength = (ULONG)length;
+        resp.EntityChunkCount = 1;
+        resp.pEntityChunks = &chunk;
+    }
+    return HttpSendHttpResponse(g_req_queue, req->RequestId, 0, &resp, NULL, &sent,
+                                NULL, 0, NULL, NULL) == NO_ERROR;
+}
+
+static void send_static_redirect(PHTTP_REQUEST req, const wchar_t *location)
+{
+    HTTP_RESPONSE resp;
+    HTTP_UNKNOWN_HEADER header;
+    char location_utf8[256];
+    ULONG sent = 0;
+    int length = WideCharToMultiByte(CP_UTF8, 0, location, -1, location_utf8,
+                                     sizeof(location_utf8), NULL, NULL);
+    if (length <= 0) {
+        send_err(req->RequestId, 500, "Internal Server Error", "redirect", "Redirect failed.");
+        return;
+    }
+    RtlZeroMemory(&resp, sizeof(resp));
+    RtlZeroMemory(&header, sizeof(header));
+    resp.StatusCode = 302;
+    resp.pReason = "Found";
+    resp.ReasonLength = 5;
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].pRawValue = "no-store";
+    resp.Headers.KnownHeaders[HttpHeaderCacheControl].RawValueLength = 8;
+    header.pName = "Location";
+    header.NameLength = 8;
+    header.pRawValue = location_utf8;
+    header.RawValueLength = (USHORT)strlen(location_utf8);
+    resp.Headers.UnknownHeaderCount = 1;
+    resp.Headers.pUnknownHeaders = &header;
+    HttpSendHttpResponse(g_req_queue, req->RequestId, 0, &resp, NULL, &sent,
+                         NULL, 0, NULL, NULL);
+}
+
+static const char *asset_content_type(const wchar_t *name)
+{
+    const wchar_t *dot = wcsrchr(name, L'.');
+    if (!dot) return "application/octet-stream";
+    if (!_wcsicmp(dot, L".html")) return "text/html; charset=utf-8";
+    if (!_wcsicmp(dot, L".js")) return "text/javascript; charset=utf-8";
+    if (!_wcsicmp(dot, L".css")) return "text/css; charset=utf-8";
+    if (!_wcsicmp(dot, L".ico")) return "image/x-icon";
+    if (!_wcsicmp(dot, L".png")) return "image/png";
+    return "application/octet-stream";
+}
+
+static BOOL asset_name_allowed(const wchar_t *name)
+{
+    static const wchar_t *allowed[] = {
+        L"index.html", L"app.js", L"style.css", L"api.js",
+        L"browser_bridge.js", L"viewer.js", L"keymap.js", L"favicon.ico"
+    };
+    for (size_t i = 0; i < ARRAYSIZE(allowed); ++i)
+        if (!wcscmp(name, allowed[i])) return TRUE;
+    return FALSE;
+}
+
+static BOOL serve_ui_asset(PHTTP_REQUEST req, const wchar_t *name)
+{
+    wchar_t exe[MAX_PATH], directory[MAX_PATH], path[MAX_PATH], alternate[MAX_PATH];
+    HANDLE file;
+    LARGE_INTEGER size;
+    BYTE *bytes;
+    DWORD read = 0;
+    BOOL head_only = req->Verb == HttpVerbHEAD;
+    if (!GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe))) return FALSE;
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (!slash) return FALSE;
+    *slash = 0;
+    wcscpy_s(directory, ARRAYSIZE(directory), exe);
+    swprintf_s(path, ARRAYSIZE(path), L"%s\\web\\%s", directory, name);
+    swprintf_s(alternate, ARRAYSIZE(alternate), L"%s\\..\\web\\%s", directory, name);
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        file = CreateFileW(alternate, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) return FALSE;
+    }
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(file);
+        return FALSE;
+    }
+    bytes = (BYTE *)malloc((size_t)size.QuadPart + 1);
+    if (!bytes) { CloseHandle(file); return FALSE; }
+    if (!ReadFile(file, bytes, (DWORD)size.QuadPart, &read, NULL) || read != (DWORD)size.QuadPart) {
+        free(bytes);
+        CloseHandle(file);
+        return FALSE;
+    }
+    CloseHandle(file);
+    send_static_bytes(req, bytes, (size_t)size.QuadPart, asset_content_type(name), head_only);
+    free(bytes);
+    return TRUE;
+}
+
+static BOOL serve_ui_request(PHTTP_REQUEST req)
+{
+    const wchar_t *path = req->CookedUrl.pAbsPath ? req->CookedUrl.pAbsPath : L"/";
+    if (req->Verb != HttpVerbGET && req->Verb != HttpVerbHEAD) return FALSE;
+    if (!wcscmp(path, L"/") || !wcscmp(path, L"/ui") || !wcscmp(path, L"/ui/")) {
+        if (!wcscmp(path, L"/ui/")) return serve_ui_asset(req, L"index.html");
+        send_static_redirect(req, L"/ui/");
+        return TRUE;
+    }
+    if (!wcscmp(path, L"/favicon.ico")) {
+        send_static_bytes(req, (const BYTE *)"", 0, "image/x-icon", TRUE);
+        return TRUE;
+    }
+    if (!wcsncmp(path, L"/ui/", 4)) {
+        const wchar_t *name = path + 4;
+        if (wcschr(name, L'\\') || wcsstr(name, L"..") || !asset_name_allowed(name))
+            return FALSE;
+        return serve_ui_asset(req, name);
+    }
+    return FALSE;
+}
+
+static BOOL path_is_absolute_wide(const wchar_t *path)
+{
+    if (!path || !path[0]) return FALSE;
+    if (path[0] == L'\\' && path[1] == L'\\') return TRUE;              /* UNC */
+    return path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');    /* drive absolute */
+}
+
+static void fs_parent_path(const wchar_t *path, wchar_t *out, size_t capacity)
+{
+    wchar_t copy[MAX_PATH];
+    size_t length;
+    wcscpy_s(copy, ARRAYSIZE(copy), path);
+    length = wcslen(copy);
+    while (length > 3 && (copy[length - 1] == L'\\' || copy[length - 1] == L'/'))
+        copy[--length] = 0;
+    wchar_t *slash = wcsrchr(copy, L'\\');
+    if (!slash) slash = wcsrchr(copy, L'/');
+    if (!slash || slash == copy) {
+        out[0] = 0;
+        return;
+    }
+    if (slash == copy + 2) slash[1] = 0;   /* C:\ */
+    else *slash = 0;
+    wcscpy_s(out, capacity, copy);
+}
+
+static BOOL fs_filter_matches(const wchar_t *name, const wchar_t *filter)
+{
+    if (!filter || !filter[0]) return TRUE;
+    size_t name_length = wcslen(name), filter_length = wcslen(filter);
+    if (filter_length > name_length) return FALSE;
+    return _wcsicmp(name + name_length - filter_length, filter) == 0;
+}
+
+static void handle_fs_request(PHTTP_REQUEST req, BOOL stat_only)
+{
+    wchar_t body[8192], requested[MAX_PATH], path[MAX_PATH], parent[MAX_PATH], filter[64] = {0};
+    wchar_t mode[16] = L"all";
+    JsonBuilder jb;
+    wchar_t json[65536];
+    char output[65536];
+    DWORD attributes;
+    ULARGE_INTEGER free_bytes = {0};
+    int bytes;
+    if (!read_raw_body_wide(req, body, ARRAYSIZE(body)) ||
+        !json_get_string(body, L"path", requested, ARRAYSIZE(requested)) || !requested[0]) {
+        send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "A host path is required.");
+        return;
+    }
+    if (!path_is_absolute_wide(requested) ||
+        !GetFullPathNameW(requested, ARRAYSIZE(path), path, NULL)) {
+        send_err(req->RequestId, 400, "Bad Request", "invalid_path", "Use an absolute host path.");
+        return;
+    }
+    attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        send_err(req->RequestId, 404, "Not Found", "not_found", "Path not found.");
+        return;
+    }
+    json_get_string(body, L"mode", mode, ARRAYSIZE(mode));
+    json_get_string(body, L"filter", filter, ARRAYSIZE(filter));
+    GetDiskFreeSpaceExW(path, &free_bytes, NULL, NULL);
+    jb_init(&jb, json, ARRAYSIZE(json));
+    jb_object_begin(&jb);
+    jb_string(&jb, L"path", path);
+    jb_bool(&jb, L"isDirectory", (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    jb_int(&jb, L"freeGb", (int)(free_bytes.QuadPart / (1024ULL * 1024ULL * 1024ULL)));
+    if (stat_only || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        jb_object_end(&jb);
+        goto send_result;
+    }
+    fs_parent_path(path, parent, ARRAYSIZE(parent));
+    if (parent[0]) jb_string(&jb, L"parent", parent);
+    jb_array_begin(&jb, L"entries");
+    {
+        wchar_t pattern[MAX_PATH + 4];
+        WIN32_FIND_DATAW data;
+        HANDLE find;
+        int emitted = 0;
+        wcscpy_s(pattern, ARRAYSIZE(pattern), path);
+        size_t length = wcslen(pattern);
+        if (length && pattern[length - 1] != L'\\' && pattern[length - 1] != L'/') {
+            if (length + 2 < ARRAYSIZE(pattern)) wcscat_s(pattern, ARRAYSIZE(pattern), L"\\");
+        }
+        wcscat_s(pattern, ARRAYSIZE(pattern), L"*");
+        find = FindFirstFileW(pattern, &data);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                BOOL is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                BOOL want_dir = !_wcsicmp(mode, L"dir") || !_wcsicmp(mode, L"dirs");
+                BOOL want_file = _wcsicmp(mode, L"dir") && _wcsicmp(mode, L"dirs");
+                wchar_t full[MAX_PATH];
+                if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
+                if (is_dir ? !want_dir && _wcsicmp(mode, L"all") != 0 && _wcsicmp(mode, L"file") != 0 &&
+                             _wcsicmp(mode, L"files") != 0
+                           : (!want_file || !fs_filter_matches(data.cFileName, filter)))
+                    continue;
+                if (emitted >= 1000) break;
+                swprintf_s(full, ARRAYSIZE(full), L"%s\\%s", path, data.cFileName);
+                if (emitted++) jb_append(&jb, L",");
+                jb_object_begin(&jb);
+                jb_string(&jb, L"name", data.cFileName);
+                jb_string(&jb, L"path", full);
+                jb_bool(&jb, L"isDir", is_dir);
+                jb_int(&jb, L"size", (int)(data.nFileSizeLow));
+                jb_object_end(&jb);
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+    }
+    jb_array_end(&jb);
+    jb_object_end(&jb);
+send_result:
+    bytes = WideCharToMultiByte(CP_UTF8, 0, json, -1, output, sizeof(output), NULL, NULL);
+    if (bytes <= 0) {
+        send_err(req->RequestId, 500, "Internal Server Error", "encoding", "Cannot encode the directory listing.");
+        return;
+    }
+    send_json(req->RequestId, 200, "OK", output);
+}
+
 
 static int handle_request(PHTTP_REQUEST req)
 {
@@ -1315,7 +1846,19 @@ static int handle_request(PHTTP_REQUEST req)
     static char buf[ASB_MAX_VMS * 16384];
     int pos, i;
 
-    /* /v1/version is open; everything else requires the token. */
+    /* Browser UI assets and login are deliberately reachable without a session. */
+    if (serve_ui_request(req)) return 0;
+    if (verb == HttpVerbPOST && wcscmp(path, L"/v1/ui/login") == 0) {
+        handle_ui_login(req);
+        return 0;
+    }
+
+    /* Everything below requires a bearer token or a browser session. */
+    if (!auth_ok(req)) {
+        send_err(req->RequestId, 401, "Unauthorized", "unauthorized", "missing or bad bearer token");
+        return 0;
+    }
+
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/version") == 0) {
         sprintf_s(buf, sizeof(buf),
             "{\"product\":\"AppSandbox\",\"version\":\"%s\",\"apiVersion\":\"%s\",\"hostOs\":\"Windows\","
@@ -1324,8 +1867,64 @@ static int handle_request(PHTTP_REQUEST req)
         send_json(req->RequestId, 200, "OK", buf);
         return 0;
     }
-    if (!auth_ok(req)) {
-        send_err(req->RequestId, 401, "Unauthorized", "unauthorized", "missing or bad bearer token");
+
+    if (verb == HttpVerbGET && wcscmp(path, L"/v1/ui/session") == 0) {
+        char session[80], csrf[80], ip[64];
+        if (!request_session_cookie(req, session, sizeof(session))) {
+            send_json(req->RequestId, 200, "OK", "{\"authenticated\":true,\"csrf\":null}");
+            return 0;
+        }
+        request_client_ip(req, ip, sizeof(ip));
+        if (!asb_ui_auth_session_validate(session, ip, NULL, FALSE, csrf, sizeof(csrf))) {
+            send_err(req->RequestId, 401, "Unauthorized", "unauthorized", "session expired");
+            return 0;
+        }
+        sprintf_s(buf, sizeof(buf), "{\"authenticated\":true,\"csrf\":\"%s\"}", csrf);
+        send_json(req->RequestId, 200, "OK", buf);
+        return 0;
+    }
+    if (verb == HttpVerbPOST && wcscmp(path, L"/v1/ui/logout") == 0) {
+        handle_ui_logout(req);
+        return 0;
+    }
+    if (verb == HttpVerbPOST && wcscmp(path, L"/v1/ui/password") == 0) {
+        wchar_t body[4096], password[512], hash[512];
+        if (!read_raw_body_wide(req, body, ARRAYSIZE(body))) {
+            send_err(req->RequestId, 400, "Bad Request", "invalid_body",
+                     "The password request body could not be read.");
+            return 0;
+        }
+        if (!json_get_string(body, L"password", password, ARRAYSIZE(password))) {
+            send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                     "A password field is required.");
+            return 0;
+        }
+        if (wcslen(password) < 8) {
+            send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                     "Password must be at least 8 characters.");
+            return 0;
+        }
+        if (!asb_ui_auth_hash_password(password, hash, ARRAYSIZE(hash)) ||
+            !asb_set_ui_password_hash(hash) || !asb_save_config()) {
+            SecureZeroMemory(password, sizeof(password));
+            SecureZeroMemory(hash, sizeof(hash));
+            send_err(req->RequestId, 500, "Internal Server Error", "password",
+                     "Could not save the UI password.");
+            return 0;
+        }
+        SecureZeroMemory(password, sizeof(password));
+        SecureZeroMemory(hash, sizeof(hash));
+        send_json(req->RequestId, 200, "OK", "{\"ok\":true}");
+        return 0;
+    }
+
+
+    if (verb == HttpVerbPOST && wcscmp(path, L"/v1/fs") == 0) {
+        handle_fs_request(req, FALSE);
+        return 0;
+    }
+    if (verb == HttpVerbPOST && wcscmp(path, L"/v1/fs/stat") == 0) {
+        handle_fs_request(req, TRUE);
         return 0;
     }
 
@@ -2170,6 +2769,9 @@ static void gen_token(void)
     g_token[40] = 0;
 }
 
+static BOOL api_bind_is_loopback(const wchar_t *bind);
+static BOOL api_bind_is_any(const wchar_t *bind);
+
 static BOOL write_discovery(int port)
 {
     wchar_t path[MAX_PATH], sddl[512];
@@ -2181,8 +2783,17 @@ static BOOL write_discovery(int port)
     BOOL present, defaulted, ok = FALSE;
     DWORD size = 0, written;
     BY_HANDLE_FILE_INFORMATION info;
-    char json[512];
+    char json[1024];
+    char bind_utf8[128], host_utf8[128];
+    const wchar_t *bind = asb_get_api_bind();
+    const wchar_t *advertise = (!bind || !bind[0] || api_bind_is_loopback(bind) || api_bind_is_any(bind))
+                                ? L"127.0.0.1" : bind;
     int length;
+    if (!WideCharToMultiByte(CP_UTF8, 0, bind ? bind : L"loopback", -1, bind_utf8,
+                             sizeof(bind_utf8), NULL, NULL) ||
+        !WideCharToMultiByte(CP_UTF8, 0, advertise, -1, host_utf8,
+                             sizeof(host_utf8), NULL, NULL))
+        return FALSE;
     programdata_path(path, MAX_PATH, L"host.json");
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) goto done;
     GetTokenInformation(token, TokenUser, NULL, 0, &size);
@@ -2206,9 +2817,11 @@ static BOOL write_discovery(int port)
                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                         user->User.Sid, NULL, dacl, NULL) != ERROR_SUCCESS) goto done;
     length = sprintf_s(json, sizeof(json),
-        "{\"endpoint\":\"http://127.0.0.1:%d\",\"port\":%d,\"token\":\"%s\","
+        "{\"endpoint\":\"http://%s:%d\",\"bind\":\"%s\",\"port\":%d,\"token\":\"%s\","
+        "\"uiEndpoint\":\"http://%s:%d/ui/\","
         "\"pid\":%lu,\"version\":\"%s\",\"apiVersion\":\"%s\",\"mcpEndpoint\":\"http://127.0.0.1:%d/mcp\",\"mcpTransport\":\"streamable-http\"}\n",
-        port, port, g_token, GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION,port);
+        host_utf8, port, bind_utf8, port, g_token, host_utf8, port,
+        GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION, port);
     if (length < 0 || !SetEndOfFile(file) ||
         !WriteFile(file, json, (DWORD)length, &written, NULL) || written != (DWORD)length ||
         !FlushFileBuffers(file)) goto done;
@@ -2232,13 +2845,61 @@ static void delete_discovery(void)
 
 /* ---- http.sys setup ---- */
 
+static BOOL api_bind_is_loopback(const wchar_t *bind)
+{
+    return !bind || !bind[0] || !_wcsicmp(bind, L"loopback") ||
+           !_wcsicmp(bind, L"localhost") || !wcscmp(bind, L"127.0.0.1");
+}
+
+static BOOL api_bind_is_any(const wchar_t *bind)
+{
+    return bind && (!_wcsicmp(bind, L"any") || !wcscmp(bind, L"0.0.0.0") ||
+                    !wcscmp(bind, L"*") || !wcscmp(bind, L"+"));
+}
+
+static BOOL api_bind_valid(const wchar_t *bind)
+{
+    IN_ADDR v4;
+    IN6_ADDR v6;
+    if (api_bind_is_loopback(bind) || api_bind_is_any(bind)) return TRUE;
+    return InetPtonW(AF_INET, bind, &v4) == 1 || InetPtonW(AF_INET6, bind, &v6) == 1;
+}
+
+static BOOL api_bind_is_ipv6(const wchar_t *bind)
+{
+    IN6_ADDR v6;
+    return bind && InetPtonW(AF_INET6, bind, &v6) == 1;
+}
+
+static BOOL build_bind_url(const wchar_t *bind, int port, wchar_t *url, size_t capacity)
+{
+    if (api_bind_is_any(bind))
+        return swprintf_s(url, capacity, L"http://+:%d/", port) > 0;
+    if (api_bind_is_loopback(bind))
+        return swprintf_s(url, capacity, L"http://127.0.0.1:%d/", port) > 0;
+    if (api_bind_is_ipv6(bind))
+        return swprintf_s(url, capacity, L"http://[%s]:%d/", bind, port) > 0;
+    return swprintf_s(url, capacity, L"http://%s:%d/", bind, port) > 0;
+}
+
+static BOOL build_loopback_url(int port, wchar_t *url, size_t capacity)
+{
+    return swprintf_s(url, capacity, L"http://127.0.0.1:%d/", port) > 0;
+}
+
 static int http_start(int *out_port)
 {
     HTTPAPI_VERSION ver = HTTPAPI_VERSION_2;
     HTTP_BINDING_INFO binding; ULONG r; int port;
     int preferred = asb_get_api_port();
+    const wchar_t *bind = asb_get_api_bind();
+    BOOL add_loopback = bind && !api_bind_is_loopback(bind) && !api_bind_is_any(bind);
     if (preferred < 1 || preferred > 65535) {
         hlog(L"FATAL: ApiPort must be an integer from 1 to 65535 in vms.cfg [Settings].");
+        return 0;
+    }
+    if (!api_bind_valid(bind)) {
+        hlog(L"FATAL: ApiBind is not a valid IPv4/IPv6 address or alias: %s", bind ? bind : L"(null)");
         return 0;
     }
 
@@ -2258,12 +2919,30 @@ static int http_start(int *out_port)
     if (r) { hlog(L"HttpSetUrlGroupProperty failed (%lu)", r); return 0; }
 
     for (port = preferred; port <= 65535; port++) {
-        wchar_t url[64];
-        swprintf_s(url, 64, L"http://127.0.0.1:%d/", port);
+        wchar_t url[256], loopback[128];
+        r = NO_ERROR;
+        if (!build_bind_url(bind, port, url, ARRAYSIZE(url))) continue;
         r = HttpAddUrlToUrlGroup(g_url_group, url, 0, 0);
-        if (r == NO_ERROR) { *out_port = port; return 1; }
+        if (r == NO_ERROR && add_loopback) {
+            if (!build_loopback_url(port, loopback, ARRAYSIZE(loopback)) ||
+                HttpAddUrlToUrlGroup(g_url_group, loopback, 0, 0) != NO_ERROR) {
+                HttpRemoveUrlFromUrlGroup(g_url_group, url, 0);
+                r = ERROR_SHARING_VIOLATION;
+            }
+        }
+        if (r == NO_ERROR) {
+            *out_port = port;
+            hlog(L"API bind: %s (http://127.0.0.1:%d/ retained for local clients%s)",
+                 bind && bind[0] ? bind : L"loopback", port,
+                 add_loopback ? L"" : L" via wildcard");
+            if (bind && !api_bind_is_loopback(bind))
+                hlog(L"WARNING: API is reachable beyond loopback over plain HTTP. "
+                     L"Use TLS, a trusted reverse proxy, or a VPN; tokens and UI passwords are not encrypted on the wire.");
+            return 1;
+        }
         if (r != ERROR_ALREADY_EXISTS && r != ERROR_SHARING_VIOLATION) {
-            hlog(L"HttpAddUrlToUrlGroup %s failed (%lu)", url, r);return 0;
+            hlog(L"HttpAddUrlToUrlGroup %s failed (%lu)", url, r);
+            return 0;
         }
     }
     hlog(L"FATAL: no free port found.");
@@ -2359,6 +3038,10 @@ static DWORD WINAPI api_thread(LPVOID unused)
         const wchar_t *path = req->CookedUrl.pAbsPath;
         if (path && !wcscmp(path,L"/mcp")) { mcp_dispatch(req);continue; }
         if (!auth_ok(req) ||
+            (path && (!wcsncmp(path, L"/ui/", 4) || !wcscmp(path, L"/ui") ||
+                      !wcscmp(path, L"/") || !wcscmp(path, L"/favicon.ico") ||
+                      !wcsncmp(path, L"/v1/ui/", 7) ||
+                      !wcscmp(path, L"/v1/fs") || !wcscmp(path, L"/v1/fs/stat"))) ||
             (req->Verb == HttpVerbGET && path &&
              (!wcscmp(path, L"/v1/version") || !wcscmp(path, L"/v1/events")))) {
             stop = handle_request(req);
@@ -2470,6 +3153,122 @@ static void lifecycle_log_cb(const wchar_t *message)
     hlog(L"%s", message);
 }
 
+static BOOL apply_api_bind_arg(const wchar_t *cmdline)
+{
+    int argc = 0;
+    wchar_t **argv;
+    BOOL applied = TRUE;
+    if (!cmdline) return TRUE;
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return FALSE;
+    for (int i = 1; i < argc; ++i) {
+        const wchar_t *value = NULL;
+        if (!_wcsicmp(argv[i], L"--api-bind")) {
+            if (i + 1 >= argc) { applied = FALSE; break; }
+            value = argv[i + 1];
+            ++i;
+        } else if (!wcsncmp(argv[i], L"--api-bind=", 11)) {
+            value = argv[i] + 11;
+        }
+        if (!value) continue;
+        if (!api_bind_valid(value)) {
+            cli_fail(L"--api-bind must be loopback, any, 0.0.0.0, or a local IPv4/IPv6 address.");
+            applied = FALSE;
+            break;
+        }
+        asb_set_api_bind(value);
+        hlog(L"API bind overridden from command line: %s", value);
+    }
+    LocalFree(argv);
+    return applied;
+}
+
+static BOOL read_console_password(const wchar_t *prompt, wchar_t *out, size_t capacity)
+{
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    size_t length;
+    if (!input || input == INVALID_HANDLE_VALUE || !GetConsoleMode(input, &mode)) {
+        fwprintf(stderr, L"Cannot read a password: no interactive console.\n");
+        return FALSE;
+    }
+    wprintf(L"%s", prompt);
+    fflush(stdout);
+    if (!SetConsoleMode(input, mode & ~ENABLE_ECHO_INPUT)) return FALSE;
+    if (!fgetws(out, (int)capacity, stdin)) {
+        SetConsoleMode(input, mode);
+        wprintf(L"\n");
+        return FALSE;
+    }
+    SetConsoleMode(input, mode);
+    wprintf(L"\n");
+    length = wcslen(out);
+    while (length && (out[length - 1] == L'\r' || out[length - 1] == L'\n'))
+        out[--length] = 0;
+    return TRUE;
+}
+
+int run_set_ui_password(void)
+{
+    HANDLE mutex;
+    wchar_t password[256], confirm[256], hash[512];
+    BOOL ok = FALSE;
+    int rc = 1;
+    mutex = CreateMutexW(NULL, FALSE, L"Global\\AppSandboxCoreHost");
+    if (!mutex) {
+        fwprintf(stderr, L"Cannot create the AppSandbox mutex (%lu).\n", GetLastError());
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        fwprintf(stderr, L"AppSandbox is running. Stop the service/app before changing the UI password.\n");
+        CloseHandle(mutex);
+        return 2;
+    }
+    if (!read_console_password(L"New UI password: ", password, ARRAYSIZE(password)) ||
+        !read_console_password(L"Confirm UI password: ", confirm, ARRAYSIZE(confirm))) {
+        goto done;
+    }
+    if (wcslen(password) < 8) {
+        fwprintf(stderr, L"Password must be at least 8 characters.\n");
+        goto done;
+    }
+    if (wcscmp(password, confirm) != 0) {
+        fwprintf(stderr, L"Passwords do not match.\n");
+        goto done;
+    }
+    if (FAILED(asb_config_load_only())) {
+        fwprintf(stderr, L"Cannot load vms.cfg.\n");
+        goto done;
+    }
+    if (!asb_ui_auth_hash_password(password, hash, ARRAYSIZE(hash))) {
+        fwprintf(stderr, L"Cannot hash the password.\n");
+        goto done;
+    }
+    if (!asb_set_ui_password_hash(hash) || !asb_save_config()) {
+        fwprintf(stderr, L"Cannot save the UI password hash to vms.cfg.\n");
+        goto done;
+    }
+    ok = TRUE;
+    rc = 0;
+done:
+    SecureZeroMemory(password, sizeof(password));
+    SecureZeroMemory(confirm, sizeof(confirm));
+    SecureZeroMemory(hash, sizeof(hash));
+    if (mutex) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    }
+    if (ok) {
+        const wchar_t *bind = asb_get_api_bind();
+        int port = asb_get_api_port();
+        fwprintf(stdout, L"UI password updated. Open http://%s:%d/ui/ and sign in.\n",
+                 (bind && bind[0] && _wcsicmp(bind, L"loopback") && _wcsicmp(bind, L"any"))
+                    ? bind : L"127.0.0.1",
+                 port);
+    }
+    return rc;
+}
+
 int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 {
     HANDLE mtx = NULL, bt = NULL;
@@ -2546,6 +3345,12 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
     if (!bt) { hlog(L"FATAL: bootstrap thread failed."); goto done; }
     while (!g_init_done) Sleep(25);
     hlog(L"core initialized + reconnected (%d VMs).", asb_vm_count());
+
+    if (!apply_api_bind_arg(cmdline)) {
+        asb_cleanup();
+        rc = 3;
+        goto done;
+    }
 
     if (!asb_api_start(hInst, NULL)) {
         hlog(L"FATAL: API startup failed.");

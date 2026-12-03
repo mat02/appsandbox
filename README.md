@@ -75,6 +75,13 @@ server, and Python SDK on Windows and macOS, with the GUI or in headless mode.
 See the [API, MCP, and Python SDK documentation](tools/headless-api/README.md)
 for setup and usage.
 
+**Browser UI.** The Windows service also serves its management UI at
+`http://<host>:<port>/ui/` (loopback by default; bind with `ApiBind` in
+`vms.cfg` or `--api-bind`). It requires the API token or a configured UI
+password and uses an HttpOnly session. The UI includes VM lifecycle, templates,
+snapshots, a host file picker, and a low-frame-rate guest preview; use RDP for
+full-speed desktop work.
+
 **How it works:** this repo also aims to be a working example of creating full desktop VMs
 programmatically with the Windows HCS/HCN APIs and Apple's Virtualization.framework. On
 Windows, App Sandbox submits a hand-built HCS machine document to `computecore.dll` /

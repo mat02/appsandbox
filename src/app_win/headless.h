@@ -8,6 +8,7 @@
    Owns the core for the process lifetime and serves a local HTTP API.
    Returns the process exit code. */
 int run_headless(HINSTANCE hInst, const wchar_t *cmdline);
+int run_set_ui_password(void);
 
 /* Service integration: the SCM owns these events. run_headless() uses them
    instead of creating its own and does not close caller-owned handles. */

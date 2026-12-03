@@ -275,6 +275,7 @@ ASB_API void asb_reconnect_running(void);
 
 /* Save VM list to vms.cfg.  Normally called automatically; exposed for UI. */
 ASB_API void asb_save(void);
+ASB_API BOOL asb_save_config(void);
 
 /* ---- Settings ---- */
 
@@ -283,6 +284,11 @@ ASB_API const wchar_t *asb_get_last_iso_path(void);
 ASB_API void asb_set_suppress_tray_warn(BOOL suppress);
 ASB_API BOOL asb_get_suppress_tray_warn(void);
 ASB_API int asb_get_api_port(void);
+ASB_API const wchar_t *asb_get_api_bind(void);
+ASB_API void asb_set_api_bind(const wchar_t *bind);
+ASB_API const wchar_t *asb_get_ui_password_hash(void);
+ASB_API BOOL asb_set_ui_password_hash(const wchar_t *hash);
+ASB_API HRESULT asb_config_load_only(void);
 
 /* Set HINSTANCE (needed by modules that use ui_get_instance). */
 ASB_API void asb_set_hinstance(HINSTANCE hInst);

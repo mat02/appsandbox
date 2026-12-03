@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <shlobj.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <stdarg.h>
 #include <virtdisk.h>
 #pragma comment(lib, "virtdisk.lib")
@@ -263,6 +264,9 @@ static void stop_template_copies(void)
 static wchar_t g_last_iso_path[MAX_PATH] = { 0 };
 static BOOL g_suppress_tray_warn = FALSE;
 static int g_api_port = ASB_API_DEFAULT_PORT;
+static wchar_t g_api_bind[64] = L"loopback";
+static wchar_t g_api_bind_saved[64] = L"loopback";
+static wchar_t g_ui_password_hash[256] = { 0 };
 
 static CRITICAL_SECTION g_cs;
 static BOOL g_initialized = FALSE;
@@ -722,6 +726,42 @@ done:
     return error;
 }
 
+static DWORD config_restrict_read(const wchar_t *path)
+{
+    HANDLE token = NULL;
+    TOKEN_USER *user = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    DWORD size = 0, error = ERROR_SUCCESS;
+    wchar_t sddl[512];
+    LPWSTR sid = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        error = GetLastError();
+        goto done;
+    }
+    GetTokenInformation(token, TokenUser, NULL, 0, &size);
+    user = malloc(size);
+    if (!user || !GetTokenInformation(token, TokenUser, user, size, &size) ||
+        !ConvertSidToStringSidW(user->User.Sid, &sid)) {
+        error = GetLastError();
+        goto done;
+    }
+    swprintf_s(sddl, ARRAYSIZE(sddl), L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)", sid);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
+                                                             &descriptor, NULL)) {
+        error = GetLastError();
+        goto done;
+    }
+    if (!SetFileSecurityW(path, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                          descriptor))
+        error = GetLastError();
+done:
+    if (descriptor) LocalFree(descriptor);
+    if (sid) LocalFree(sid);
+    free(user);
+    if (token) CloseHandle(token);
+    return error;
+}
+
 static BOOL looks_like_bare_guid(const wchar_t *text)
 {
     size_t i, length = wcslen(text);
@@ -780,6 +820,9 @@ static BOOL save_vm_list(void)
     }
 
     fwprintf(f, L"[Settings]\nApiPort=%d\n", g_api_port);
+    fwprintf(f, L"ApiBind=%s\n", g_api_bind_saved);
+    if (g_ui_password_hash[0] != L'\0')
+        fwprintf(f, L"UiPasswordHash=%s\n", g_ui_password_hash);
     if (g_last_iso_path[0] != L'\0')
         fwprintf(f, L"LastIsoPath=%s\n", g_last_iso_path);
     if (g_suppress_tray_warn)
@@ -858,8 +901,9 @@ static BOOL save_vm_list(void)
     if (fclose(f) != 0) ok = FALSE;
     if (ok) {
         DWORD error=config_allow_user_write(temporary);
+        if (!error) error=config_restrict_read(temporary);
         if (error) {
-            asb_log(L"Cannot grant the current user write access to VM configuration (%lu).",error);
+            asb_log(L"Cannot secure VM configuration permissions (%lu).",error);
             ok=FALSE;
         }
     }
@@ -982,6 +1026,12 @@ static void load_vm_list(void)
                 g_suppress_tray_warn = (_wtoi(line + 17) != 0);
             else if (wcsncmp(line, L"ApiPort=", 8) == 0)
                 g_api_port = asb_api_parse_port(line + 8);
+            else if (wcsncmp(line, L"ApiBind=", 8) == 0) {
+                wcsncpy_s(g_api_bind, ARRAYSIZE(g_api_bind), line + 8, _TRUNCATE);
+                wcsncpy_s(g_api_bind_saved, ARRAYSIZE(g_api_bind_saved), line + 8, _TRUNCATE);
+            }
+            else if (wcsncmp(line, L"UiPasswordHash=", 15) == 0)
+                wcsncpy_s(g_ui_password_hash, ARRAYSIZE(g_ui_password_hash), line + 15, _TRUNCATE);
             continue;
         }
 
@@ -3130,6 +3180,19 @@ ASB_API void asb_set_vm_removed_callback(AsbVmRemovedCallback cb, void *user_dat
 
 /* ---- Init / Cleanup ---- */
 
+ASB_API HRESULT asb_config_load_only(void)
+{
+    if (g_initialized) return S_OK;
+    InitializeCriticalSection(&g_cs);
+    for (int i = 0; i < ASB_MAX_VMS; ++i) g_vm_order[i] = &g_vm_storage[i];
+    g_vm_count = 0;
+    g_config_load_failed = FALSE;
+    load_vm_list();
+    scan_templates();
+    g_initialized = TRUE;
+    return g_config_load_failed ? E_FAIL : S_OK;
+}
+
 ASB_API HRESULT asb_init(void)
 {
     if (g_initialized) return S_OK;
@@ -5116,6 +5179,7 @@ ASB_API void asb_reconnect_running(void)
 /* ---- Persistence ---- */
 
 ASB_API void asb_save(void) { save_vm_list(); }
+ASB_API BOOL asb_save_config(void) { return save_vm_list(); }
 
 /* ---- Settings accessors ---- */
 
@@ -5142,6 +5206,29 @@ ASB_API BOOL asb_get_suppress_tray_warn(void)
 ASB_API int asb_get_api_port(void)
 {
     return g_api_port;
+}
+
+ASB_API const wchar_t *asb_get_api_bind(void)
+{
+    return g_api_bind;
+}
+
+ASB_API void asb_set_api_bind(const wchar_t *bind)
+{
+    if (bind && bind[0])
+        wcsncpy_s(g_api_bind, ARRAYSIZE(g_api_bind), bind, _TRUNCATE);
+}
+
+ASB_API const wchar_t *asb_get_ui_password_hash(void)
+{
+    return g_ui_password_hash;
+}
+
+ASB_API BOOL asb_set_ui_password_hash(const wchar_t *hash)
+{
+    if (!hash) return FALSE;
+    wcsncpy_s(g_ui_password_hash, ARRAYSIZE(g_ui_password_hash), hash, _TRUNCATE);
+    return TRUE;
 }
 
 /* ---- Internal access (for UI layer) ---- */

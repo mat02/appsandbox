@@ -11,11 +11,37 @@
      rewriting VM names, usernames, paths, and snapshot names as you type. -->
 <body spellcheck="false" autocorrect="off" autocapitalize="off">
 
+<!-- Browser UI login (hidden by default; native WebView2 never shows it). -->
+<div class="browser-login-backdrop" id="browser-login" hidden>
+    <form class="browser-login-card" id="browser-login-form">
+        <h2>App Sandbox</h2>
+        <p class="browser-login-help">Sign in with the UI password or the API token.</p>
+        <label for="browser-password">Password or token</label>
+        <input type="password" id="browser-password" name="password"
+               autocomplete="current-password"
+               autocorrect="off" autocapitalize="off" spellcheck="false">
+        <label class="browser-remember">
+            <input type="checkbox" id="browser-remember" name="remember"> Remember this device
+        </label>
+        <button type="submit" class="primary browser-login-button" id="browser-login-button">Sign in</button>
+        <p class="browser-login-error" id="browser-login-error" hidden></p>
+        <p class="browser-login-status" id="browser-login-status"></p>
+        <p class="browser-login-note">
+            The password is stored as a PBKDF2 hash. The API token is the same
+            value in <code>%ProgramData%\AppSandbox\host.json</code>.
+            For remote access, use HTTPS or a trusted VPN; plain HTTP does not
+            encrypt the password or token on the wire.
+        </p>
+    </form>
+</div>
+
 <!-- Virtual Machines -->
 <section id="vm-section">
     <div class="section-header">
         <h2>Sandboxes</h2>
         <button id="btn-new-sandbox" class="primary" onclick="openCreateModal()">+ New Sandbox</button>
+        <button id="browser-logout" class="browser-only" hidden>Sign out</button>
+        <button id="browser-set-password" class="browser-only" hidden>UI password</button>
     </div>
     <div class="vm-table-wrap">
         <table id="vm-table">
@@ -335,6 +361,10 @@
     </div>
 </div>
 
+<script src="api.js"></script>
+<script src="keymap.js"></script>
+<script src="viewer.js"></script>
+<script src="browser_bridge.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

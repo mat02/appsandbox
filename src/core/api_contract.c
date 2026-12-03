@@ -6,13 +6,27 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+extern const wchar_t *asb_get_api_bind(void);
+#endif
 
 void asb_api_log_endpoints(unsigned port)
 {
     const char *names[]={"API","MCP"},*paths[]={"/v1","/mcp"};
+    const char *host = "127.0.0.1";
+#ifdef _WIN32
+    char host_buffer[128];
+    const wchar_t *bind = asb_get_api_bind();
+    if (bind && bind[0] && wcscmp(bind, L"loopback") && wcscmp(bind, L"localhost") &&
+        wcscmp(bind, L"any") && wcscmp(bind, L"0.0.0.0") && wcscmp(bind, L"*")) {
+        if (WideCharToMultiByte(CP_UTF8, 0, bind, -1, host_buffer, sizeof(host_buffer), NULL, NULL))
+            host = host_buffer;
+    }
+#endif
     for (unsigned i=0;i<2;++i) {
-        char message[128];
-        snprintf(message,sizeof(message),"%s: http://127.0.0.1:%u%s",names[i],port,paths[i]);
+        char message[192];
+        snprintf(message,sizeof(message),"%s: http://%s:%u%s",names[i],host,port,paths[i]);
         CoreVmEvent event={0};
         event.type=CORE_VM_EVENT_LOG;event.str_value=message;
         asb_events_emit(&event);

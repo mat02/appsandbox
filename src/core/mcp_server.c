@@ -10,7 +10,10 @@
 #include <wchar.h>
 #include <limits.h>
 #include <time.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+extern const wchar_t *asb_get_api_bind(void);
+#else
 #include <pthread.h>
 #endif
 
@@ -309,12 +312,26 @@ void asb_mcp_destroy(AsbMcp *s)
 }
 int asb_mcp_origin_allowed(AsbMcp *s,const char *origin)
 {
-    char expected[80];
+    char expected[128];
     if (!origin || !origin[0]) return 1;
     snprintf(expected,sizeof(expected),"http://127.0.0.1:%u",s->port);
     if (!strcmp(origin,expected)) return 1;
     snprintf(expected,sizeof(expected),"http://localhost:%u",s->port);
-    return !strcmp(origin,expected);
+    if (!strcmp(origin,expected)) return 1;
+#ifdef _WIN32
+    {
+        const wchar_t *bind=asb_get_api_bind();
+        if (bind && bind[0] && wcscmp(bind,L"loopback") && wcscmp(bind,L"localhost") &&
+            wcscmp(bind,L"any") && wcscmp(bind,L"0.0.0.0") && wcscmp(bind,L"*")) {
+            char host[96];
+            if (WideCharToMultiByte(CP_UTF8,0,bind,-1,host,sizeof(host),NULL,NULL)>0) {
+                snprintf(expected,sizeof(expected),"http://%s:%u",host,s->port);
+                if (!strcmp(origin,expected)) return 1;
+            }
+        }
+    }
+#endif
+    return 0;
 }
 static Session *session(AsbMcp *s,const char *id,int create)
 {

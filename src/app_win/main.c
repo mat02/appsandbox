@@ -16,6 +16,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     if (asb_host_service_dispatch(&service_result)) return service_result;
     if (asb_gpu_broker_dispatch(&broker_result)) return broker_result;
 
+    if (pCmdLine && wcsstr(pCmdLine, L"--set-ui-password")) {
+        int rc = run_set_ui_password();
+        OleUninitialize();
+        return rc;
+    }
+
     (void)hPrevInstance;
     (void)pCmdLine;
 

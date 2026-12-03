@@ -50,7 +50,9 @@ const netNames = ['None', 'NAT', 'External', 'Internal'];
  * same listener.
  */
 
-var hostBridge = (function() {
+var hostBridge = window.AsbBrowserBridge
+    ? window.AsbBrowserBridge.create()
+    : (function() {
     var isWebView2 = !!(window.chrome && window.chrome.webview);
     var isWKWebView = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.host);
 

@@ -59,6 +59,18 @@ to create and run VMs and serve the local API/MCP endpoints.
 appsandbox.exe --headless
 ```
 
+Use `--api-bind` for a one-run override. `ApiBind` in `[Settings]` is the
+persistent setting; the service uses the config value.
+
+```powershell
+appsandbox.exe --headless --api-bind 0.0.0.0
+```
+
+Accepted values are `loopback`/`127.0.0.1`, `any`/`0.0.0.0`/`*`, or a local
+IPv4/IPv6 address. A specific non-loopback bind keeps a loopback URL for local
+clients. Binding beyond loopback over plain HTTP exposes the bearer token and UI
+password to the network; use TLS, a trusted reverse proxy, or a VPN.
+
 macOS:
 
 ```sh
@@ -80,17 +92,38 @@ require an open viewer window.
 
 ## Connect and discover capabilities
 
-The services listen on `127.0.0.1`. AppSandbox writes the selected endpoint and a
-per-run bearer token to `host.json`:
+The services listen on the configured `ApiBind` address (loopback by default).
+AppSandbox writes the selected endpoint and a per-run bearer token to
+`host.json`:
 
 | Host | Discovery file |
 |---|---|
 | Windows | `%ProgramData%\AppSandbox\host.json` |
 | macOS | `~/Library/Application Support/AppSandbox/host.json` |
 
-The file contains `endpoint`, `port`, `token`, `pid`, `version`, `apiVersion`,
-`mcpEndpoint`, and `mcpTransport`. Read it after starting AppSandbox so clients
-use the current connection details.
+The file contains `endpoint`, `bind`, `port`, `token`, `pid`, `version`,
+`apiVersion`, `uiEndpoint`, `mcpEndpoint`, and `mcpTransport`. Read it after
+starting AppSandbox so clients use the current connection details.
+
+### Browser UI
+
+When `ApiBind` is non-loopback, open `http://<host>:<port>/ui/`; on the host use
+`http://127.0.0.1:<port>/ui/`. The UI requires either the API token or a UI
+password. The UI password is stored as a salted PBKDF2 hash in `vms.cfg`; set it
+interactively with:
+
+```powershell
+'C:\Program Files\AppSandbox\AppSandbox.exe' --set-ui-password
+```
+
+The browser login establishes an HttpOnly, SameSite=Strict session cookie.
+Cookie-authenticated mutations require the `X-ASB-CSRF` header returned by
+`POST /v1/ui/login` or `GET /v1/ui/session`. The API token remains available for
+scripts and MCP clients. `GET /v1/version` and all management routes require
+authentication; only the static `/ui/` assets and the login endpoint are
+anonymous.
+
+
 
 ### Python
 
@@ -117,9 +150,9 @@ The exception exposes `status` and `body`. A missing resource raises
 
 Use the discovery file's `endpoint` with routes under `/v1`. Send
 `Authorization: Bearer <token>` on authenticated requests and
-`Content-Type: application/json` when sending a JSON body. `GET /v1/version`
-is available without authentication. Send `{}` for POST or PUT operations
-that have no options.
+`Content-Type: application/json` when sending a JSON body. Send `{}` for POST or PUT operations
+that have no options. All `/v1` routes, including `GET /v1/version`, require the
+bearer token or a browser UI session.
 
 `GET /v1/operations` returns the operation catalogue, including each operation's
 name, HTTP method, path, and input schema. Python exposes it through
@@ -619,6 +652,11 @@ place of `/template-ids/{template_id}`.
 | Method | Path | Operation |
 |---|---|---|
 | GET | `/version`, `/host`, `/operations` | Version/capabilities, host capacity, operation catalogue |
+| POST | `/ui/login` | Browser UI login; returns session cookie and CSRF token |
+| GET | `/ui/session` | Browser UI session/CSRF status |
+| POST | `/ui/logout` | Revoke the browser session |
+| POST | `/ui/password` | Set the UI password (requires authenticated request) |
+| POST | `/fs`, `/fs/stat` | Authenticated host path listing or stat |
 | GET | `/vms` | List VMs |
 | POST | `/vms` | Create VM |
 | GET, PUT | `/vm-ids/{vm_id}` | VM status or edit |
