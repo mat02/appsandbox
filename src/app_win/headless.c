@@ -1664,7 +1664,7 @@ static const char *asset_content_type(const wchar_t *name)
 static BOOL asset_name_allowed(const wchar_t *name)
 {
     static const wchar_t *allowed[] = {
-        L"index.html", L"app.js", L"style.css", L"api.js",
+        L"index.html", L"app.js", L"style.css", L"api.js", L"host-bridge.js",
         L"browser_bridge.js", L"viewer.js", L"keymap.js", L"favicon.ico"
     };
     for (size_t i = 0; i < ARRAYSIZE(allowed); ++i)
