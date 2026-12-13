@@ -1332,7 +1332,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
         wcscpy_s(instance->gpu_id, 512, config->gpu_id);
-        instance->gpu_share_percent = config->gpu_share_percent;
+        instance->gpu_partition_count = config->gpu_partition_count;
         instance->network_mode = config->network_mode;
         instance->vlan_id = config->vlan_id;
         instance->is_template = config->is_template;
@@ -1425,7 +1425,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
         instance->cpu_cores = config->cpu_cores;
         instance->gpu_mode = config->gpu_mode;
         wcscpy_s(instance->gpu_id, 512, config->gpu_id);
-        instance->gpu_share_percent = config->gpu_share_percent;
+        instance->gpu_partition_count = config->gpu_partition_count;
         instance->network_mode = config->network_mode;
         instance->vlan_id = config->vlan_id;
         instance->is_template = config->is_template;
@@ -1458,6 +1458,17 @@ static HRESULT hcs_apply_gpu(VmInstance *instance)
         return S_OK;
 
     ui_log(L"Applying GPU-PV...");
+    /* Partition count is a host-wide VMMS setting (Set-VMHostPartitionableGpu),
+       applied before asking HCS for a partition. 0 leaves it unchanged. */
+    if (instance->gpu_partition_count) {
+        const wchar_t *gpu_key = instance->gpu_id[0] ? instance->gpu_id : NULL;
+        HRESULT count_hr = gpu_set_partition_count(gpu_key, instance->gpu_partition_count);
+        if (FAILED(count_hr))
+            ui_log(L"Warning: could not set GPU partition count %lu (0x%08X); continuing with current host count.",
+                   (unsigned long)instance->gpu_partition_count, count_hr);
+        else
+            ui_log(L"GPU partition count set to %lu.", (unsigned long)instance->gpu_partition_count);
+    }
 
     for (attempt = 0; attempt < 2; attempt++) {
         if (instance->gpu_id[0] &&

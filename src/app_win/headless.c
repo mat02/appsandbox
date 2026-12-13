@@ -307,7 +307,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         "\"building\":%s,\"progress\":%d,\"sshState\":%d,\"sshPort\":%lu,"
         "\"sshEnabled\":%s,\"sshDeployKey\":%s,"
         "\"ramMb\":%lu,\"hddGb\":%lu,\"cpuCores\":%lu,\"gpuMode\":%d,"
-        "\"gpuSharePercent\":%lu,\"networkMode\":%d,"
+        "\"gpuPartitionCount\":%lu,\"networkMode\":%d,"
         "\"vlanId\":%lu,\"displayOpen\":%s,\"gpuId\":",
         derive_state(v),
         v->running ? "true" : "false", v->agent_online ? "true" : "false",
@@ -317,7 +317,7 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
         (unsigned long)v->ssh_port,
         v->ssh_enabled ? "true" : "false", v->ssh_deploy_key ? "true" : "false",
         (unsigned long)v->ram_mb, (unsigned long)v->hdd_gb, (unsigned long)v->cpu_cores,
-        v->gpu_mode, (unsigned long)v->gpu_share_percent, v->network_mode,
+        v->gpu_mode, (unsigned long)v->gpu_partition_count, v->network_mode,
         (unsigned long)v->vlan_id, display_is_open(v->unique_id) ? "true" : "false");
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"macAddress\":");
@@ -406,7 +406,7 @@ static int build_host_info(char *buf, int cap)
     const GpuList *gpus = asb_gpu_list();
     wchar_t pd[MAX_PATH];
     int i, count, pos, vmCores = 0, vmRamMb = 0, vmHddGb = 0;
-    int allocated_cores = 0, allocated_ram_mb = 0, gpu_share_total = 0;
+    int allocated_cores = 0, allocated_ram_mb = 0, gpu_partitions_used = 0;
     ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     asb_default_disk_directory(pd,MAX_PATH);
     freeB.QuadPart = 0; GetDiskFreeSpaceExW(pd, &freeB, NULL, NULL);
@@ -416,20 +416,20 @@ static int build_host_info(char *buf, int cap)
         if (!v) continue;
         allocated_cores += (int)v->cpu_cores;
         allocated_ram_mb += (int)v->ram_mb;
-        gpu_share_total += (int)v->gpu_share_percent;
+        if (v->gpu_mode == GPU_DEFAULT && v->running) gpu_partitions_used++;
         if (v->running) { vmCores += (int)v->cpu_cores; vmRamMb += (int)v->ram_mb; }
         vmHddGb += (int)v->hdd_gb;
     }
     pos = sprintf_s(buf, cap,
         "{\"hostCores\":%lu,\"hostRamMb\":%llu,\"freeGb\":%llu,"
         "\"vmCores\":%d,\"vmRamMb\":%d,\"vmHddGb\":%d,"
-        "\"allocatedCpuCores\":%d,\"allocatedRamMb\":%d,\"gpuShareTotal\":%d,"
+        "\"allocatedCpuCores\":%d,\"allocatedRamMb\":%d,\"gpuPartitionsUsed\":%d,"
         "\"defaultDiskDirectory\":",
         (unsigned long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),
         (unsigned long long)(ms.ullTotalPhys / (1024ULL * 1024)),
         (unsigned long long)(freeB.QuadPart / (1024ULL * 1024 * 1024)),
         vmCores, vmRamMb, vmHddGb,
-        allocated_cores, allocated_ram_mb, gpu_share_total);
+        allocated_cores, allocated_ram_mb, gpu_partitions_used);
     asb_default_disk_directory(pd, MAX_PATH);
     pos = append_wstr(buf, cap, pos, pd);
     pos += sprintf_s(buf + pos, cap - pos, ",\"gpus\":[");
@@ -441,7 +441,10 @@ static int build_host_info(char *buf, int cap)
         pos = append_wstr(buf, cap, pos, gpus->gpus[i].name);
         pos += sprintf_s(buf + pos, cap - pos, ",\"location\":");
         pos = append_wstr(buf, cap, pos, gpus->gpus[i].location);
-        pos += sprintf_s(buf + pos, cap - pos, "}");
+        pos += sprintf_s(buf + pos, cap - pos, ",\"partitionCount\":%lu,\"validPartitionCounts\":[", (unsigned long)gpus->gpus[i].partition_count);
+        for (int c = 0; c < gpus->gpus[i].valid_partition_count_count; c++)
+            pos += sprintf_s(buf + pos, cap - pos, "%s%lu", c ? "," : "", (unsigned long)gpus->gpus[i].valid_partition_counts[c]);
+        pos += sprintf_s(buf + pos, cap - pos, "]}");
     }
     pos += sprintf_s(buf + pos, cap - pos, "]");
     wchar_t choices[32768];
@@ -2115,14 +2118,14 @@ static int handle_request(PHTTP_REQUEST req)
                     return 0;
                 }
             }
-            if (api_json_get_int(body, L"gpuSharePercent", &iv)) {
-                if (iv < 0 || iv > 100) {
+            if (api_json_get_int(body, L"gpuPartitionCount", &iv)) {
+                if (iv < 0) {
                     SecureZeroMemory(pass, sizeof(pass));
                     send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                             "gpuSharePercent must be between 0 and 100");
+                             "gpuPartitionCount must be nonnegative");
                     return 0;
                 }
-                cfg.gpu_share_percent = (DWORD)iv;
+                cfg.gpu_partition_count = (DWORD)iv;
             }
             if (api_json_get_int(body, L"networkMode", &iv)) cfg.network_mode = iv;
             if (api_json_get_int(body, L"imageIndex", &iv)) {
@@ -2329,10 +2332,10 @@ static int handle_request(PHTTP_REQUEST req)
                     const char *error=asb_api_validate_ram_mb(iv);
                     if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
                 }
-                if (api_json_get_int(body, L"gpuSharePercent", &iv)) {
-                    if (iv < 0 || iv > 100) {
+                if (api_json_get_int(body, L"gpuPartitionCount", &iv)) {
+                    if (iv < 0) {
                         send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                                 "gpuSharePercent must be between 0 and 100");
+                                 "gpuPartitionCount must be nonnegative");
                         return 0;
                     }
                 }
@@ -2411,8 +2414,8 @@ static int handle_request(PHTTP_REQUEST req)
                     hr = asb_vm_set_cpu(vm, (DWORD)iv);
                 if (SUCCEEDED(hr) && has_gpu)
                     hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
-                if (SUCCEEDED(hr) && api_json_get_int(body, L"gpuSharePercent", &iv))
-                    hr = asb_vm_set_gpu_share(vm, (DWORD)iv);
+                if (SUCCEEDED(hr) && api_json_get_int(body, L"gpuPartitionCount", &iv))
+                    hr = asb_vm_set_gpu_partition_count(vm, (DWORD)iv);
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);

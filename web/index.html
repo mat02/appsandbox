@@ -164,10 +164,10 @@
                 </select>
             </div>
 
-            <label for="gpu-share" id="gpu-share-label">GPU Share:</label>
-            <div class="form-row" id="gpu-share-row">
-                <input type="number" id="gpu-share" value="0" min="0" max="100" step="1" class="input-sm"> %
-                <span class="host-info">Scheduling hint; GPU is shared dynamically</span>
+            <label for="gpu-partition-count" id="gpu-partition-label">GPU Partitions:</label>
+            <div class="form-row" id="gpu-partition-row">
+                <select id="gpu-partition-count" class="input-sm"></select>
+                <span class="host-info">Host-wide partition count applied at start; 0 uses the current setting</span>
             </div>
 
             <label for="net-mode" class="windows-host-only">Network:</label>
@@ -275,10 +275,10 @@
                     </select>
                 </div>
 
-                <label for="edit-gpu-share" id="edit-gpu-share-label" class="win-only">GPU Share:</label>
-                <div class="form-row win-only" id="edit-gpu-share-row">
-                    <input type="number" id="edit-gpu-share" min="0" max="100" step="1" class="input-sm"> %
-                    <span class="host-info">Scheduling hint; GPU is shared</span>
+                <label for="edit-gpu-partition-count" id="edit-gpu-partition-label" class="win-only">GPU Partitions:</label>
+                <div class="form-row win-only" id="edit-gpu-partition-row">
+                    <select id="edit-gpu-partition-count" class="input-sm"></select>
+                    <span class="host-info">Host-wide partition count applied at start; 0 uses the current setting</span>
                 </div>
 
                 <label class="win-only">MAC Address:</label>

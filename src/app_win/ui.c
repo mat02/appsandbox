@@ -256,7 +256,7 @@ static void build_host_info_json(JsonBuilder *jb)
     GpuList *gpu_list = asb_gpu_list();
     DWORD host_cores, host_ram_mb;
     DWORD vm_cores = 0, vm_ram_mb = 0, vm_hdd_gb = 0;
-    DWORD allocated_cores = 0, allocated_ram_mb = 0, gpu_share_total = 0;
+    DWORD allocated_cores = 0, allocated_ram_mb = 0, gpu_partitions_used = 0;
     wchar_t base_dir[MAX_PATH];
     int free_gb;
     int i, count = asb_vm_count();
@@ -271,7 +271,7 @@ static void build_host_info_json(JsonBuilder *jb)
         if (!v) continue;
         allocated_cores += v->cpu_cores;
         allocated_ram_mb += v->ram_mb;
-        gpu_share_total += v->gpu_share_percent;
+        if (v->gpu_mode == GPU_DEFAULT && v->running) gpu_partitions_used++;
         if (v->running) { vm_cores += v->cpu_cores; vm_ram_mb += v->ram_mb; }
         vm_hdd_gb += v->hdd_gb;
     }
@@ -285,7 +285,7 @@ static void build_host_info_json(JsonBuilder *jb)
     jb_int(jb, L"vmRamMb", (int)vm_ram_mb);
     jb_int(jb, L"allocatedCpuCores", (int)allocated_cores);
     jb_int(jb, L"allocatedRamMb", (int)allocated_ram_mb);
-    jb_int(jb, L"gpuShareTotal", (int)gpu_share_total);
+    jb_int(jb, L"gpuPartitionsUsed", (int)gpu_partitions_used);
     jb_int(jb, L"freeGb", free_gb);
     jb_int(jb, L"vmHddGb", (int)vm_hdd_gb);
     jb_string(jb, L"defaultDiskDirectory", base_dir);
@@ -296,6 +296,14 @@ static void build_host_info_json(JsonBuilder *jb)
         jb_string(jb, L"id", gpu_list->gpus[i].interface_path);
         jb_string(jb, L"name", gpu_list->gpus[i].name);
         jb_string(jb, L"location", gpu_list->gpus[i].location);
+        jb_int(jb, L"partitionCount", (int)gpu_list->gpus[i].partition_count);
+        jb_append(jb, L"\"validPartitionCounts\":[");
+        for (int c = 0; c < gpu_list->gpus[i].valid_partition_count_count; c++) {
+            wchar_t num[32];
+            swprintf_s(num, ARRAYSIZE(num), c == 0 ? L"%d" : L",%d", (int)gpu_list->gpus[i].valid_partition_counts[c]);
+            jb_append(jb, num);
+        }
+        jb_append(jb, L"]");
         jb_object_end(jb);
     }
     jb_array_end(jb);
@@ -353,7 +361,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
     jb_int(jb, L"gpuMode", v->gpu_mode);
-    jb_int(jb, L"gpuSharePercent", (int)v->gpu_share_percent);
+    jb_int(jb, L"gpuPartitionCount", (int)v->gpu_partition_count);
     jb_string(jb, L"gpuId", v->gpu_id);
     jb_string(jb, L"gpuName", v->gpu_name);
     jb_string(jb, L"macAddress", v->mac_address);
@@ -1189,13 +1197,13 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_get_int(json, L"ramMb", &val)) cfg.ram_mb = (DWORD)val;
         if (json_get_int(json, L"cpuCores", &val)) cfg.cpu_cores = (DWORD)val;
         if (json_get_int(json, L"gpuMode", &val)) cfg.gpu_mode = val;
-        if (json_get_int(json, L"gpuSharePercent", &val)) {
-            if (val < 0 || val > 100) {
+        if (json_get_int(json, L"gpuPartitionCount", &val)) {
+            if (val < 0) {
                 SecureZeroMemory(pass_buf, sizeof(pass_buf));
-                ui_show_alert(L"GPU share must be between 0 and 100 percent.");
+                ui_show_alert(L"GPU partition count must be nonnegative.");
                 return;
             }
-            cfg.gpu_share_percent = (DWORD)val;
+            cfg.gpu_partition_count = (DWORD)val;
         }
         if (json_get_int(json, L"networkMode", &val)) cfg.network_mode = val;
         if (json_get_int(json, L"vlanId", &val)) {
@@ -1419,10 +1427,10 @@ static void handle_webview2_message(const wchar_t *json)
                         if (FAILED(hr)) error = L"Could not select the network adapter or switch.";
                     }
                 }
-                else if (wcscmp(field, L"gpuSharePercent") == 0) {
-                    int share = _wtoi(value);
-                    if (share < 0 || share > 100) error = L"GPU share must be between 0 and 100 percent.";
-                    else hr = asb_vm_set_gpu_share(vm, (DWORD)share);
+                else if (wcscmp(field, L"gpuPartitionCount") == 0) {
+                    int count = _wtoi(value);
+                    if (count < 0) error = L"GPU partition count must be nonnegative.";
+                    else hr = asb_vm_set_gpu_partition_count(vm, (DWORD)count);
                 }
                 else if (wcscmp(field, L"vlanId") == 0) {
                     int vlan = _wtoi(value);

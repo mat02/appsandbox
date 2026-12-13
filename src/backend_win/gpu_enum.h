@@ -26,6 +26,13 @@ typedef struct {
     wchar_t interface_path[512]; /* GPU-PV partition adapter device interface path */
     wchar_t driver_store_path[MAX_PATH]; /* DriverStore\FileRepository\<folder> path */
     wchar_t service[128];       /* Kernel driver service name (e.g. "nvlddmkm") */
+    DWORD  valid_partition_counts[32];
+    int    valid_partition_count_count;
+    DWORD  partition_count;    /* current host partition count; 0 = unknown */
+    UINT64 total_compute;
+    UINT64 available_compute;
+    UINT64 total_vram;
+    UINT64 available_vram;
 } GpuInfo;
 
 typedef struct {
@@ -40,6 +47,16 @@ typedef struct {
    Returns TRUE on success. */
 BOOL gpu_enumerate(GpuList *list);
 BOOL gpu_is_available(const wchar_t *gpu_id);
+
+/* Fill partition-count/resource fields for GPUs already enumerated by
+   SetupAPI, by matching instance_path against
+   ROOT\virtualization\v2 Msvm_PartitionableGpu.Name. Best effort per GPU. */
+void gpu_query_partition_counts(GpuList *list);
+
+/* Set the host-wide partition count for one GPU via the same VMMS WMI
+   object used by Set-VMHostPartitionableGpu (PartitionCount + Put()).
+   This is a host-global setting, not a per-VM quota. Returns HRESULT. */
+HRESULT gpu_set_partition_count(const wchar_t *gpu_id, DWORD partition_count);
 
 /* Get the DriverStore folder path for the default GPU-PV capable GPU.
    Returns TRUE and fills out_path on success.

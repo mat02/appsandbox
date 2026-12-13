@@ -242,6 +242,16 @@ function updateHostInfo(info) {
         JSON.stringify(info.gpus) !== JSON.stringify(lastHostInfo && lastHostInfo.gpus))
         populateGpus(info.gpus);
     lastHostInfo = info;
+    if (!hostBridge.isMac) {
+        var createSelection = selectedGpu('gpu-mode');
+        refreshGpuPartitionOptions('gpu-partition-count', createSelection.gpuId,
+            Number(document.getElementById('gpu-partition-count').value));
+        if (editVmState) {
+            var editSelection = selectedGpu('edit-gpu-mode');
+            refreshGpuPartitionOptions('edit-gpu-partition-count', editSelection.gpuId,
+                Number(document.getElementById('edit-gpu-partition-count').value));
+        }
+    }
     var diskDirectory = document.getElementById('disk-directory');
     if (diskDirectoryBeforeEdit === null && info.defaultDiskDirectory &&
         (!diskDirectory.value || diskDirectory.value === previousDefault))
@@ -253,7 +263,7 @@ function updateHostInfo(info) {
     el = document.getElementById('host-ram');
     if (el) el.textContent = 'Host: ' + info.hostRamMb + ' MB | VMs using: ' + info.vmRamMb + ' MB' +
         (typeof info.allocatedRamMb === 'number' ? ' | Allocated: ' + info.allocatedRamMb + ' MB' : '') +
-        (typeof info.gpuShareTotal === 'number' ? ' | GPU: ' + info.gpuShareTotal + '%' : '');
+        (typeof info.gpuPartitionsUsed === 'number' ? ' | GPU partitions in use: ' + info.gpuPartitionsUsed : '');
     document.getElementById('edit-host-cpu').textContent = document.getElementById('host-cpu').textContent;
     document.getElementById('edit-host-ram').textContent = document.getElementById('host-ram').textContent;
     if (previousDefault !== info.defaultDiskDirectory) refreshDiskSpaceInfo();
@@ -303,8 +313,40 @@ function populateGpus(gpus) {
     });
 }
 
+function refreshGpuPartitionOptions(partitionSelectId, gpuId, preferred) {
+    var select = document.getElementById(partitionSelectId);
+    if (!select) return;
+    var gpu = null;
+    if (gpuId && lastHostInfo && lastHostInfo.gpus) {
+        for (var i = 0; i < lastHostInfo.gpus.length; i++)
+            if (lastHostInfo.gpus[i].id === gpuId) { gpu = lastHostInfo.gpus[i]; break; }
+    }
+    var counts = gpu && Array.isArray(gpu.validPartitionCounts) ? gpu.validPartitionCounts : [];
+    var current = gpu && typeof gpu.partitionCount === 'number' ? gpu.partitionCount : null;
+    var label0 = current ? '0 (host default, current: ' + current + ')' : '0 (host default)';
+    var wanted = Number.isInteger(preferred) && preferred >= 0 ? preferred : 0;
+    while (select.options.length) select.remove(0);
+    function add(value, label) {
+        var option = document.createElement('option');
+        option.value = String(value);
+        option.textContent = label;
+        select.appendChild(option);
+    }
+    add(0, label0);
+    counts.forEach(function(count) { if (count) add(count, String(count) + ' partitions'); });
+    if (wanted && counts.indexOf(wanted) < 0 && wanted !== 0) add(wanted, String(wanted) + ' partitions');
+    select.value = String(wanted);
+    if (select.selectedIndex < 0) select.value = '0';
+}
+
 ['gpu-mode', 'edit-gpu-mode'].forEach(function(id) {
-    document.getElementById(id).addEventListener('change', function() { updateGpuTitle(this); });
+    document.getElementById(id).addEventListener('change', function() {
+        updateGpuTitle(this);
+        var selection = selectedGpu(id);
+        var partitionId = id === 'gpu-mode' ? 'gpu-partition-count' : 'edit-gpu-partition-count';
+        var current = Number(document.getElementById(partitionId).value);
+        refreshGpuPartitionOptions(partitionId, selection.gpuId, current);
+    });
 });
 
 function selectedDiskDirectory() {
@@ -601,10 +643,10 @@ function createValidationError(isTemplate) {
         var input = document.getElementById(numericFields[i][0]);
         if (input.value === '' || !input.validity.valid) return numericFields[i][1];
     }
-    var gpuShare = document.getElementById('gpu-share');
+    var gpuPartitionCount = Number(document.getElementById('gpu-partition-count').value);
     if (!hostBridge.isMac && selectedGpu('gpu-mode').gpuMode === 1 &&
-        (gpuShare.value === '' || !gpuShare.validity.valid))
-        return 'GPU share must be a whole number between 0 and 100 percent.';
+        (!Number.isInteger(gpuPartitionCount) || gpuPartitionCount < 0))
+        return 'GPU partition count must be a whole number of at least 0.';
     if (!hostBridge.isMac && Number(document.getElementById('net-mode').value) === 2) {
         var vlanInput = document.getElementById('vlan-id');
         if (vlanInput.value === '' || !vlanInput.validity.valid)
@@ -720,19 +762,23 @@ function updateNetworkSelector(prefix) {
 }
 
 function onGpuModeChange() {
-    var mode = selectedGpu('gpu-mode').gpuMode;
-    var show = (!hostBridge.isMac && mode === 1) ? '' : 'none';
-    document.getElementById('gpu-share').style.display = show;
-    document.getElementById('gpu-share-label').style.display = show;
-    document.getElementById('gpu-share-row').style.display = show;
+    var selection = selectedGpu('gpu-mode');
+    var show = (!hostBridge.isMac && selection.gpuMode === 1) ? '' : 'none';
+    refreshGpuPartitionOptions('gpu-partition-count', selection.gpuId,
+        Number(document.getElementById('gpu-partition-count').value));
+    document.getElementById('gpu-partition-count').style.display = show;
+    document.getElementById('gpu-partition-label').style.display = show;
+    document.getElementById('gpu-partition-row').style.display = show;
 }
 
 function onEditGpuModeChange() {
-    var mode = selectedGpu('edit-gpu-mode').gpuMode;
-    var show = (!hostBridge.isMac && mode === 1) ? '' : 'none';
-    document.getElementById('edit-gpu-share').style.display = show;
-    document.getElementById('edit-gpu-share-label').style.display = show;
-    document.getElementById('edit-gpu-share-row').style.display = show;
+    var selection = selectedGpu('edit-gpu-mode');
+    var show = (!hostBridge.isMac && selection.gpuMode === 1) ? '' : 'none';
+    refreshGpuPartitionOptions('edit-gpu-partition-count', selection.gpuId,
+        Number(document.getElementById('edit-gpu-partition-count').value));
+    document.getElementById('edit-gpu-partition-count').style.display = show;
+    document.getElementById('edit-gpu-partition-label').style.display = show;
+    document.getElementById('edit-gpu-partition-row').style.display = show;
 }
 
 function onNetModeChange(prefix = '') {
@@ -750,7 +796,7 @@ function gatherConfig() {
        Linux-version dropdown is dormant (see applyOsTypeUI). */
     var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
     var imageIndex = document.getElementById('image-index').valueAsNumber;
-    var gpuShare = document.getElementById('gpu-share').valueAsNumber;
+    var gpuPartitionCount = Number(document.getElementById('gpu-partition-count').value);
     var netMode = hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value);
     var vlanId = document.getElementById('vlan-id').valueAsNumber;
     return {
@@ -769,9 +815,9 @@ function gatherConfig() {
         ramMb:       alignRamMb(document.getElementById('ram-size').valueAsNumber),
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
-        gpuSharePercent: (gpu.gpuMode === 1 && !hostBridge.isMac &&
-                          Number.isInteger(gpuShare) && gpuShare >= 0 && gpuShare <= 100)
-            ? gpuShare : undefined,
+        gpuPartitionCount: (gpu.gpuMode === 1 && !hostBridge.isMac &&
+                          Number.isInteger(gpuPartitionCount) && gpuPartitionCount >= 0)
+            ? gpuPartitionCount : undefined,
         gpuId:       gpu.gpuId,
         networkMode: netMode,
         netAdapter:  hostBridge.isMac ? '' : document.getElementById('net-adapter').value,
@@ -807,7 +853,7 @@ function onSshToggle() {
 function clearCreateForm() {
     document.getElementById('image-path').value = '';
     document.getElementById('image-index').value = 1;
-    document.getElementById('gpu-share').value = 0;
+    refreshGpuPartitionOptions('gpu-partition-count', selectedGpu('gpu-mode').gpuId, 0);
     document.getElementById('vlan-id').value = 0;
     document.getElementById('auto-start').checked = false;
     document.getElementById('auto-start-order').value = 100;
@@ -960,7 +1006,7 @@ function openCreateModal() {
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
-    document.getElementById('gpu-share').value = 0;
+    refreshGpuPartitionOptions('gpu-partition-count', selectedGpu('gpu-mode').gpuId, 0);
     document.getElementById('auto-start').checked = false;
     document.getElementById('auto-start-order').value = 100;
     document.getElementById('auto-start-delay').value = 0;
@@ -1371,7 +1417,8 @@ function openEditVmModal(idx) {
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
     setGpuSelection('edit-gpu-mode', vm);
-    document.getElementById('edit-gpu-share').value = vm.gpuSharePercent || 0;
+    refreshGpuPartitionOptions('edit-gpu-partition-count', vm.gpuId, vm.gpuPartitionCount || 0);
+    onEditGpuModeChange();
     document.getElementById('edit-mac').textContent = vm.macAddress || '';
     document.getElementById('edit-auto-start').checked = !!vm.autoStart;
     document.getElementById('edit-auto-start-order').value = vm.autoStartOrder || 100;
@@ -1411,7 +1458,7 @@ function editVmValues() {
     };
     if (!hostBridge.isMac) {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
-        values.gpuSharePercent = document.getElementById('edit-gpu-share').valueAsNumber;
+        values.gpuPartitionCount = Number(document.getElementById('edit-gpu-partition-count').value);
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
         values.netAdapter = editVmState.netAdapter;
         values.vlanId = document.getElementById('edit-vlan-id').valueAsNumber;
@@ -1432,8 +1479,8 @@ function editVmValidationError(values) {
     if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
         return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
     if (!hostBridge.isMac && values.gpuMode === 1 &&
-        (!Number.isInteger(values.gpuSharePercent) || values.gpuSharePercent < 0 || values.gpuSharePercent > 100))
-        return 'GPU share must be a whole number between 0 and 100 percent.';
+        (!Number.isInteger(values.gpuPartitionCount) || values.gpuPartitionCount < 0))
+        return 'GPU partition count must be a whole number of at least 0.';
     if (!hostBridge.isMac && values.networkMode === 2 &&
         (!Number.isInteger(values.vlanId) || values.vlanId < 0 || values.vlanId > 4094))
         return 'VLAN ID must be a whole number between 0 and 4094.';
@@ -1457,7 +1504,7 @@ function updateEditVmModal() {
     var disk = document.getElementById('edit-hdd-size');
     disk.min = vm.hddGb;
     if (!hostBridge.isMac) {
-        fields.gpuSharePercent = 'edit-gpu-share';
+        fields.gpuPartitionCount = 'edit-gpu-partition-count';
         fields.networkMode = 'edit-net-mode';
         fields.vlanId = 'edit-vlan-id';
         fields.autoStart = 'edit-auto-start';
@@ -1529,8 +1576,8 @@ async function saveEditVm() {
     var values = editVmValues();
     var edits = [];
     var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
-    var gpuShareChanged = values.gpuMode === 1 &&
-        values.gpuSharePercent !== (draft.initial.gpuSharePercent || 0);
+    var gpuPartitionChanged = values.gpuMode === 1 &&
+        values.gpuPartitionCount !== (draft.initial.gpuPartitionCount || 0);
     var vlanChanged = values.networkMode === 2 &&
         values.vlanId !== (draft.initial.vlanId || 0);
     var autoStartChanged = values.autoStart !== !!draft.initial.autoStart;
@@ -1545,8 +1592,8 @@ async function saveEditVm() {
             netAdapter: values.networkMode === 2 ? netAdapter : undefined
         });
     }
-    if (!hostBridge.isMac && gpuShareChanged)
-        edits.push({ field: 'gpuSharePercent', value: String(values.gpuSharePercent) });
+    if (!hostBridge.isMac && gpuPartitionChanged)
+        edits.push({ field: 'gpuPartitionCount', value: String(values.gpuPartitionCount) });
     if (!hostBridge.isMac && vlanChanged)
         edits.push({ field: 'vlanId', value: String(values.vlanId) });
     if (!hostBridge.isMac && autoStartChanged)

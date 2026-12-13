@@ -256,7 +256,7 @@ A VM status object contains:
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
-hddGb, cpuCores, gpuMode, gpuSharePercent, networkMode, netAdapter, vlanId,
+hddGb, cpuCores, gpuMode, gpuPartitionCount, networkMode, netAdapter, vlanId,
 displayOpen, gpuId, gpuName, macAddress, autoStart, autoStartOrder,
 autoStartDelayMs
 ```
@@ -327,7 +327,7 @@ Paths refer to files and directories on the host running AppSandbox.
 | `cpuCores` | At least 1. Omitted or zero uses 4. |
 | `gpuMode` | `0` None, `1` Default GPU mode. Acceleration depends on the host and guest platform. |
 | `gpuId` | Select a GPU from `host()["gpus"]` on Windows hosts. |
-| `gpuSharePercent` | External scheduling hint, `0..100`, not a hardware-enforced HCS setting. `25` models a four-VM split; AppSandbox GPU-PV still asks HCS for an available partition and shares the GPU dynamically. |
+| `gpuPartitionCount` | Host GPU partition count. `0` keeps the current host count. Otherwise must be one of the selected GPU's `validPartitionCounts` from `host()["gpus"]`; applied host-wide at VM start. |
 | `networkMode` | Defaults to `1` NAT. Supported values are listed in `capabilities.networkModes`. |
 | `netAdapter` | Windows External networking adapter name or the `netAdapter` value of an existing switch from `host_status`. Use an empty string for automatic adapter selection. |
 | `vlanId` | Windows External network only: 802.1Q VLAN ID (0–4094) applied to the VM's HNS endpoint when attached to a trunk switch. Omitted or `0` leaves the endpoint untagged. |
@@ -368,12 +368,14 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 | `shutdown_daemon(force=False)` | `(status, body)`; stop AppSandbox; active VMs prevent shutdown unless forced |
 
 `host()` returns `hostCores`, `hostRamMb`, `freeGb`, `vmCores`, `vmRamMb`,
-`allocatedCpuCores`, `allocatedRamMb`, `gpuShareTotal`, `vmHddGb`,
+`allocatedCpuCores`, `allocatedRamMb`, `gpuPartitionsUsed`, `vmHddGb`,
 `defaultDiskDirectory`, and `gpus`. `vmCores`/`vmRamMb` count running VMs;
 `allocated*` count all VMs, running or stopped. GPU entries contain `id`,
-`name`, and `location`; macOS returns an empty GPU-selection list.
+`name`, `location`, `partitionCount` (current host count), and
+`validPartitionCounts` (counts accepted by the host); macOS returns an empty
+GPU-selection list.
 
-`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `gpuSharePercent`,
+`edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, `gpuPartitionCount`,
 `networkMode`, `netAdapter`, `vlanId`, `autoStart`, `autoStartOrder`, and
 `autoStartDelayMs`. The VM must be stopped and its configuration
 unlocked. Names are fixed at creation. Query failures raise exceptions;

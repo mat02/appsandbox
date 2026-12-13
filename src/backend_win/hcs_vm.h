@@ -39,7 +39,7 @@ typedef struct {
     DWORD   cpu_cores;
     int     gpu_mode;
     wchar_t gpu_id[512];
-    DWORD   gpu_share_percent;    /* external scheduling hint; HCS still uses 0xffff */
+    DWORD   gpu_partition_count;    /* 0 = keep host count; else ValidPartitionCounts value */
     int     network_mode;         /* NET_NONE, NET_NAT, NET_EXTERNAL, or NET_INTERNAL */
     DWORD   vlan_id;              /* External trunk VLAN (0 = untagged) */
     wchar_t mac_address[18];
@@ -67,7 +67,7 @@ typedef struct {
     int         gpu_mode;
     wchar_t     gpu_name[256];
     wchar_t     gpu_id[512];
-    DWORD       gpu_share_percent;
+    DWORD       gpu_partition_count;
     int         network_mode;
     wchar_t     net_adapter[256];     /* Adapter name or switch target for External network */
     DWORD       vlan_id;              /* External trunk VLAN (0 = untagged) */

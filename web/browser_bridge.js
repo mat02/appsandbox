@@ -345,7 +345,7 @@
                 body.gpuMode = Number(value);
                 if (data.gpuId !== undefined) body.gpuId = data.gpuId || '';
                 break;
-            case 'gpuSharePercent': body.gpuSharePercent = Number(value); break;
+            case 'gpuPartitionCount': body.gpuPartitionCount = Number(value); break;
             case 'networkMode':
                 body.networkMode = Number(value);
                 if (Number(value) === 2 && data.netAdapter !== undefined)

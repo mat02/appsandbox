@@ -304,7 +304,7 @@ typedef struct { const wchar_t *name;int type;size_t limit; } Field;
 static const Field fields[]={
     {L"ramMb",API_JSON_NUMBER,0},{L"hddGb",API_JSON_NUMBER,0},
     {L"cpuCores",API_JSON_NUMBER,0},{L"gpuMode",API_JSON_NUMBER,0},
-    {L"gpuSharePercent",API_JSON_NUMBER,0},
+    {L"gpuPartitionCount",API_JSON_NUMBER,0},
     {L"autoStart",API_JSON_TRUE,0},{L"autoStartOrder",API_JSON_NUMBER,0},
     {L"autoStartDelayMs",API_JSON_NUMBER,0},
     {L"imageIndex",API_JSON_NUMBER,0},
@@ -465,6 +465,6 @@ const char *asb_api_vm_fields_json(void)
         "\"agentOnline\",\"installComplete\",\"building\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
         "\"vlanId\",\"displayOpen\",\"gpuId\",\"gpuName\",\"macAddress\","
-        "\"gpuSharePercent\",\"autoStart\",\"autoStartOrder\",\"autoStartDelayMs\","
+        "\"gpuPartitionCount\",\"autoStart\",\"autoStartOrder\",\"autoStartDelayMs\","
         "\"diskResizeSupported\",\"agentVersion\"]";
 }

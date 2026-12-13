@@ -116,6 +116,25 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
     return NULL;
 }
 
+/* 0 = leave the host count unchanged. Otherwise the value must be one of
+   the selected GPU's driver-reported ValidPartitionCounts. */
+static const wchar_t *validate_gpu_partition_count(int gpu_mode, const wchar_t *gpu_id,
+                                                   DWORD partition_count)
+{
+    const GpuInfo *gpu;
+    int i;
+    if (partition_count == 0) return NULL;
+    if (gpu_mode != GPU_DEFAULT)
+        return L"A GPU partition count requires Default GPU mode.";
+    gpu = (gpu_id && gpu_id[0]) ? find_gpu(gpu_id) : (g_gpu_list.count ? &g_gpu_list.gpus[0] : NULL);
+    if (!gpu || gpu->valid_partition_count_count <= 0)
+        return L"The selected GPU does not report partition counts.";
+    for (i = 0; i < gpu->valid_partition_count_count; i++) {
+        if (gpu->valid_partition_counts[i] == partition_count) return NULL;
+    }
+    return L"GPU partition count must be one of the values reported by the selected GPU.";
+}
+
 /* Prepare the GL mapping-layer Plan9 share for a Windows GPU guest: ensure the
  * D3D mapping layers (OpenCL/Vulkan/dxil) are fetched/cached on the host, stage
  * Mesa's standalone OpenGL trio (opengl32/gallium_wgl/z-1) alongside them, then
@@ -857,8 +876,8 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"GpuName=%s\n", VM_AT(i).gpu_name);
         if (VM_AT(i).gpu_id[0])
             fwprintf(f, L"GpuId=%s\n", VM_AT(i).gpu_id);
-        if (VM_AT(i).gpu_share_percent)
-            fwprintf(f, L"GpuSharePercent=%lu\n", VM_AT(i).gpu_share_percent);
+        if (VM_AT(i).gpu_partition_count)
+            fwprintf(f, L"GpuPartitionCount=%lu\n", VM_AT(i).gpu_partition_count);
         fwprintf(f, L"NetworkMode=%d\n", VM_AT(i).network_mode);
         if (VM_AT(i).vlan_id)
             fwprintf(f, L"VlanId=%lu\n", VM_AT(i).vlan_id);
@@ -1062,8 +1081,10 @@ static void load_vm_list(void)
             wcscpy_s(vm->gpu_name, 256, line + 8);
         else if (wcsncmp(line, L"GpuId=", 6) == 0)
             wcsncpy_s(vm->gpu_id, ARRAYSIZE(vm->gpu_id), line + 6, _TRUNCATE);
+        else if (wcsncmp(line, L"GpuPartitionCount=", 18) == 0)
+            vm->gpu_partition_count = (DWORD)_wtoi(line + 18);
         else if (wcsncmp(line, L"GpuSharePercent=", 16) == 0)
-            vm->gpu_share_percent = (DWORD)_wtoi(line + 16);
+            { /* legacy cosmetic hint; ignored in favour of GpuPartitionCount */ }
         else if (wcsncmp(line, L"GpuDevicePath=", 14) == 0)
             { /* ignored - backwards compat */ }
         else if (wcsncmp(line, L"NetworkMode=", 12) == 0)
@@ -1977,7 +1998,7 @@ done:
                     inst->running = TRUE;
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
-                    inst->gpu_share_percent = heap_inst->gpu_share_percent;
+                    inst->gpu_partition_count = heap_inst->gpu_partition_count;
                     memcpy(&inst->gpu_shares, &heap_inst->gpu_shares, sizeof(inst->gpu_shares));
                     update_vm_gpu_name(inst);
                     inst->network_mode = heap_inst->network_mode;
@@ -3089,7 +3110,7 @@ done:
                     inst->running = TRUE;
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
-                    inst->gpu_share_percent = heap_inst->gpu_share_percent;
+                    inst->gpu_partition_count = heap_inst->gpu_partition_count;
                     update_vm_gpu_name(inst);
                     inst->network_mode = heap_inst->network_mode;
                     inst->network_id = args->network_id;
@@ -3627,8 +3648,8 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
                                                     config->name, config->is_template);
         if (!error) error = asb_validate_password(effective_os, config->password);
         if (!error) error = asb_validate_gpu_selection(config->gpu_mode, config->gpu_id);
-        if (!error && config->gpu_share_percent > 100)
-            error = L"GPU share must be between 0 and 100 percent.";
+        if (!error)
+            error = validate_gpu_partition_count(config->gpu_mode, config->gpu_id, config->gpu_partition_count);
         if (!error && config->auto_start_order > 1000000)
             error = L"Auto-start order must be between 0 and 1000000.";
         if (!error && config->auto_start_delay_ms > 3600000)
@@ -3657,7 +3678,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     cfg.image_index = config->image_index ? config->image_index : 1;
     cfg.cpu_cores = config->cpu_cores;
     cfg.gpu_mode = config->gpu_mode;
-    cfg.gpu_share_percent = config->gpu_share_percent;
+    cfg.gpu_partition_count = config->gpu_partition_count;
     if (config->gpu_id && config->gpu_id[0])
         wcscpy_s(cfg.gpu_id, ARRAYSIZE(cfg.gpu_id), find_gpu(config->gpu_id)->interface_path);
     cfg.network_mode = config->network_mode;
@@ -3792,7 +3813,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     if (is_template_create) {
         cfg.gpu_mode = GPU_NONE;
         cfg.gpu_id[0] = L'\0';
-        cfg.gpu_share_percent = 0;
+        cfg.gpu_partition_count = 0;
         cfg.network_mode = NET_NONE;
     }
 
@@ -3851,7 +3872,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
-            inst->gpu_share_percent = cfg.gpu_share_percent;
+            inst->gpu_partition_count = cfg.gpu_partition_count;
             inst->auto_start = !is_template_create && config->auto_start;
             inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
             inst->auto_start_delay_ms = config->auto_start_delay_ms;
@@ -3970,7 +3991,7 @@ build_failed:
             inst->cpu_cores = cfg.cpu_cores;
             inst->gpu_mode = cfg.gpu_mode;
             wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), cfg.gpu_id);
-            inst->gpu_share_percent = cfg.gpu_share_percent;
+            inst->gpu_partition_count = cfg.gpu_partition_count;
             inst->auto_start = !is_template_create && config->auto_start;
             inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
             inst->auto_start_delay_ms = config->auto_start_delay_ms;
@@ -4099,7 +4120,7 @@ build_failed:
     }
 
     update_vm_gpu_name(inst);
-    inst->gpu_share_percent = cfg.gpu_share_percent;
+    inst->gpu_partition_count = cfg.gpu_partition_count;
     inst->auto_start = !is_template_create && config->auto_start;
     inst->auto_start_order = config->auto_start_order ? config->auto_start_order : 100;
     inst->auto_start_delay_ms = config->auto_start_delay_ms;
@@ -4217,7 +4238,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.hdd_gb = inst->hdd_gb;
         args->config.cpu_cores = inst->cpu_cores;
         args->config.gpu_mode = inst->gpu_mode;
-        args->config.gpu_share_percent = inst->gpu_share_percent;
+        args->config.gpu_partition_count = inst->gpu_partition_count;
         wcscpy_s(args->config.gpu_id, ARRAYSIZE(args->config.gpu_id), inst->gpu_id);
         args->config.network_mode = inst->network_mode;
         args->config.vlan_id = inst->vlan_id;
@@ -4668,17 +4689,17 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
     return S_OK;
 }
 
-ASB_API HRESULT asb_vm_set_gpu_share(AsbVm vm, DWORD percent)
+ASB_API HRESULT asb_vm_set_gpu_partition_count(AsbVm vm, DWORD partition_count)
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
     VmInstance *inst = &VM_AT(idx);
     if (!vm_config_editable(inst)) return E_ACCESSDENIED;
-    if (percent > 100) return E_INVALIDARG;
-    DWORD previous = inst->gpu_share_percent;
-    inst->gpu_share_percent = percent;
+    if (validate_gpu_partition_count(inst->gpu_mode, inst->gpu_id, partition_count)) return E_INVALIDARG;
+    DWORD previous = inst->gpu_partition_count;
+    inst->gpu_partition_count = partition_count;
     if (!save_vm_list()) {
-        inst->gpu_share_percent = previous;
+        inst->gpu_partition_count = previous;
         return E_FAIL;
     }
     notify_state(vm, inst->running, g_state_ud);

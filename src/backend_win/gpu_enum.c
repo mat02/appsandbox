@@ -84,6 +84,209 @@ static void wmi_free_string(wchar_t *s)
     if (s) HeapFree(GetProcessHeap(), 0, s);
 }
 
+/* Get a DWORD property (VT_I4/VT_I2/VT_UI1/VT_UI2/VT_UI4/VT_INT are accepted). */
+static BOOL wmi_get_dword(IWbemClassObject *obj, const wchar_t *prop, DWORD *out)
+{
+    VARIANT v;
+    if (!obj || !prop || !out) return FALSE;
+    VariantInit(&v);
+    if (FAILED(obj->lpVtbl->Get(obj, prop, 0, &v, NULL, NULL))) return FALSE;
+    switch (v.vt) {
+    case VT_I4: case VT_INT: *out = (DWORD)v.lVal; break;
+    case VT_I2: *out = (DWORD)(USHORT)v.iVal; break;
+    case VT_UI1: *out = v.bVal; break;
+    case VT_UI2: *out = v.uiVal; break;
+    case VT_UI4: *out = v.ulVal; break;
+    default: VariantClear(&v); return FALSE;
+    }
+    VariantClear(&v);
+    return TRUE;
+}
+
+/* Get a UINT64 property (VT_I8/VT_UI8 arrays from CIM are handled by caller). */
+static BOOL wmi_get_uint64(IWbemClassObject *obj, const wchar_t *prop, UINT64 *out)
+{
+    VARIANT v;
+    if (!obj || !prop || !out) return FALSE;
+    VariantInit(&v);
+    if (FAILED(obj->lpVtbl->Get(obj, prop, 0, &v, NULL, NULL))) return FALSE;
+    switch (v.vt) {
+    case VT_I8: *out = (UINT64)v.llVal; break;
+    case VT_UI8: *out = v.ullVal; break;
+    case VT_I4: case VT_INT: *out = (UINT64)(UINT32)v.lVal; break;
+    case VT_UI4: *out = v.ulVal; break;
+    case VT_I2: *out = (UINT64)(USHORT)v.iVal; break;
+    case VT_UI2: *out = v.uiVal; break;
+    case VT_UI1: *out = v.bVal; break;
+    default: VariantClear(&v); return FALSE;
+    }
+    VariantClear(&v);
+    return TRUE;
+}
+
+/* Get a uint16-array property (ValidPartitionCounts) into a bounded buffer. */
+static int wmi_get_dword_array(IWbemClassObject *obj, const wchar_t *prop,
+                               DWORD *out, int out_max)
+{
+    VARIANT v;
+    SAFEARRAY *sa = NULL;
+    long lb = 0, ub = -1;
+    int count = 0;
+    if (!obj || !prop || !out || out_max <= 0) return 0;
+    VariantInit(&v);
+    if (FAILED(obj->lpVtbl->Get(obj, prop, 0, &v, NULL, NULL))) return 0;
+    if (v.vt == (VT_ARRAY | VT_I2) || v.vt == (VT_ARRAY | VT_UI2) ||
+        v.vt == (VT_ARRAY | VT_I4) || v.vt == (VT_ARRAY | VT_UI4) ||
+        v.vt == (VT_ARRAY | VT_UI1)) {
+        sa = v.parray;
+        if (sa && SUCCEEDED(SafeArrayGetLBound(sa, 1, &lb)) &&
+            SUCCEEDED(SafeArrayGetUBound(sa, 1, &ub)) && ub >= lb) {
+            long i;
+            for (i = lb; i <= ub && count < out_max; i++) {
+                DWORD val = 0;
+                HRESULT hr = E_FAIL;
+                if (v.vt == (VT_ARRAY | VT_I2)) { SHORT s = 0; hr = SafeArrayGetElement(sa, &i, &s); val = (DWORD)(USHORT)s; }
+                else if (v.vt == (VT_ARRAY | VT_UI2)) { USHORT s = 0; hr = SafeArrayGetElement(sa, &i, &s); val = s; }
+                else if (v.vt == (VT_ARRAY | VT_I4)) { LONG s = 0; hr = SafeArrayGetElement(sa, &i, &s); val = (DWORD)s; }
+                else if (v.vt == (VT_ARRAY | VT_UI4)) { ULONG s = 0; hr = SafeArrayGetElement(sa, &i, &s); val = (DWORD)s; }
+                else { BYTE s = 0; hr = SafeArrayGetElement(sa, &i, &s); val = s; }
+                if (SUCCEEDED(hr)) out[count++] = val;
+            }
+        }
+    } else if (v.vt == VT_I2 || v.vt == VT_UI2 || v.vt == VT_I4 || v.vt == VT_UI4) {
+        DWORD val = 0;
+        switch (v.vt) {
+        case VT_I2: val = (DWORD)(USHORT)v.iVal; break;
+        case VT_UI2: val = v.uiVal; break;
+        case VT_I4: val = (DWORD)v.lVal; break;
+        default: val = v.ulVal; break;
+        }
+        out[count++] = val;
+    }
+    VariantClear(&v);
+    return count;
+}
+
+/* Fill partition fields for already-enumerated GPUs from
+   ROOT\virtualization\v2 Msvm_PartitionableGpu, matched by Name ==
+   instance_path (the SetupAPI path AppSandbox stores). */
+void gpu_query_partition_counts(GpuList *list)
+{
+    IWbemServices *svc = NULL;
+    IEnumWbemClassObject *en = NULL;
+    IWbemClassObject *obj = NULL;
+    HRESULT hr;
+    BOOL com_inited = FALSE;
+    int i;
+
+    if (!list || list->count <= 0) return;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (hr == S_OK || hr == S_FALSE) com_inited = TRUE;
+    else if (hr != RPC_E_CHANGED_MODE) {
+        hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        if (hr == S_OK || hr == S_FALSE) com_inited = TRUE;
+        else goto done;
+    }
+    CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
+                         RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
+    svc = wmi_connect(L"ROOT\\virtualization\\v2");
+    if (!svc) goto done;
+    en = wmi_query(svc, L"SELECT Name, ValidPartitionCounts, PartitionCount, "
+                        L"TotalCompute, AvailableCompute, TotalVRAM, AvailableVRAM "
+                        L"FROM Msvm_PartitionableGpu");
+    if (!en) goto done;
+    ULONG returned = 0;
+    while (SUCCEEDED(en->lpVtbl->Next(en, 5000, 1, &obj, &returned)) && returned && obj) {
+        wchar_t *name = wmi_get_string(obj, L"Name");
+        if (name) {
+            for (i = 0; i < list->count; i++) {
+                GpuInfo *gpu = &list->gpus[i];
+                /* Msvm_PartitionableGpu.Name is the GPUPARAV device-interface
+                   path (\\?\PCI#...\GPUPARAV), i.e. our interface_path, not the
+                   SetupAPI instance path (PCI\...). Match either. */
+                if (_wcsicmp(gpu->interface_path, name) != 0 &&
+                    _wcsicmp(gpu->instance_path, name) != 0) continue;
+                gpu->valid_partition_count_count = wmi_get_dword_array(
+                    obj, L"ValidPartitionCounts", gpu->valid_partition_counts,
+                    ARRAYSIZE(gpu->valid_partition_counts));
+                (void)wmi_get_dword(obj, L"PartitionCount", &gpu->partition_count);
+                (void)wmi_get_uint64(obj, L"TotalCompute", &gpu->total_compute);
+                (void)wmi_get_uint64(obj, L"AvailableCompute", &gpu->available_compute);
+                (void)wmi_get_uint64(obj, L"TotalVRAM", &gpu->total_vram);
+                (void)wmi_get_uint64(obj, L"AvailableVRAM", &gpu->available_vram);
+                break;
+            }
+            wmi_free_string(name);
+        }
+        obj->lpVtbl->Release(obj);
+        obj = NULL;
+    }
+done:
+    if (obj) obj->lpVtbl->Release(obj);
+    if (en) en->lpVtbl->Release(en);
+    if (svc) svc->lpVtbl->Release(svc);
+    if (com_inited) CoUninitialize();
+}
+
+/* Set one GPU's host partition count via Msvm_PartitionableGpu.Put(),
+   the same object/calls used by Set-VMHostPartitionableGpu. */
+HRESULT gpu_set_partition_count(const wchar_t *gpu_id, DWORD partition_count)
+{
+    IWbemServices *svc = NULL;
+    IEnumWbemClassObject *en = NULL;
+    IWbemClassObject *obj = NULL;
+    HRESULT hr = E_FAIL;
+    BOOL com_inited = FALSE;
+    wchar_t query[1024];
+    wchar_t escaped[1024];
+    const wchar_t *src;
+    wchar_t *dst;
+
+    if (!gpu_id || !gpu_id[0] || partition_count == 0) return E_INVALIDARG;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (hr == S_OK || hr == S_FALSE) com_inited = TRUE;
+    else if (hr != RPC_E_CHANGED_MODE) {
+        hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        if (hr == S_OK || hr == S_FALSE) com_inited = TRUE;
+        else goto done;
+    }
+    CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
+                         RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
+    svc = wmi_connect(L"ROOT\\virtualization\\v2");
+    if (!svc) { hr = E_FAIL; goto done; }
+    src = gpu_id; dst = escaped;
+    while (*src && dst < escaped + ARRAYSIZE(escaped) - 2) {
+        if (*src == L'\'') *dst++ = L'\'';
+        *dst++ = *src++;
+    }
+    *dst = L'\0';
+    swprintf_s(query, ARRAYSIZE(query),
+               L"SELECT * FROM Msvm_PartitionableGpu WHERE Name='%s'", escaped);
+    en = wmi_query(svc, query);
+    {
+        ULONG returned = 0;
+        if (!en || FAILED(en->lpVtbl->Next(en, 5000, 1, &obj, &returned)) || !returned || !obj) {
+            hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            goto done;
+        }
+    }
+    {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_I2;
+        v.iVal = (SHORT)partition_count;
+        hr = obj->lpVtbl->Put(obj, L"PartitionCount", 0, &v, 0);
+        VariantClear(&v);
+        if (SUCCEEDED(hr)) hr = svc->lpVtbl->PutInstance(svc, 0, obj, 0, NULL);
+    }
+done:
+    if (obj) obj->lpVtbl->Release(obj);
+    if (en) en->lpVtbl->Release(en);
+    if (svc) svc->lpVtbl->Release(svc);
+    if (com_inited) CoUninitialize();
+    return hr;
+}
+
 /* Resolve DriverStore path by scanning actual loaded driver files via WMI.
    Mirrors the PowerShell approach:
      1. Win32_PNPSignedDriver WHERE DeviceName → DeviceID
@@ -320,6 +523,12 @@ BOOL gpu_enumerate(GpuList *list)
 
         list->gpus[list->count].driver_store_path[0] = L'\0';
         list->gpus[list->count].service[0] = L'\0';
+        list->gpus[list->count].valid_partition_count_count = 0;
+        list->gpus[list->count].partition_count = 0;
+        list->gpus[list->count].total_compute = 0;
+        list->gpus[list->count].available_compute = 0;
+        list->gpus[list->count].total_vram = 0;
+        list->gpus[list->count].available_vram = 0;
 
         if (CM_Get_Device_IDW(dev_data.DevInst,
                 list->gpus[list->count].instance_path, 512, 0) != CR_SUCCESS)
@@ -393,6 +602,7 @@ BOOL gpu_enumerate(GpuList *list)
     SetupDiDestroyDeviceInfoList(iface_set);
 
     disambiguate_gpu_names(list, addresses);
+    gpu_query_partition_counts(list);
 
     /* Build Plan9 shares from the DriverStore paths found above */
     {
