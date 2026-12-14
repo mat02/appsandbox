@@ -50,10 +50,13 @@ window.AsbViewer = (function() {
         controlButton.textContent = 'Take control';
         var sasButton = document.createElement('button');
         sasButton.textContent = 'Ctrl+Alt+Del';
+        var filesButton = document.createElement('button');
+        filesButton.textContent = 'File transfer';
         var closeButton = document.createElement('button');
         closeButton.textContent = 'Close';
         toolbar.appendChild(controlButton);
         toolbar.appendChild(sasButton);
+        toolbar.appendChild(filesButton);
         toolbar.appendChild(closeButton);
 
         var hint = document.createElement('p');
@@ -162,6 +165,9 @@ window.AsbViewer = (function() {
                 document.activeElement.blur();
         }
 
+        filesButton.onclick = function() {
+            window.open('/ui/file-explorer.html#vmId=' + encodeURIComponent(vm.id), '_blank', 'noopener');
+        };
         controlButton.onclick = takeControl;
         sasButton.onclick = async function() {
             try { await window.AsbApi.post(base + '/sas', {}); setStatus('Sent Ctrl+Alt+Del'); }

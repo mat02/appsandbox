@@ -261,6 +261,9 @@ static wchar_t *wide_path(const char *path)
 }
 
 typedef struct { HANDLE parent,root; } FileStage;
+static __declspec(thread) int restricted_host_thread;
+
+void asb_files_restrict_host_thread(int enabled) { restricted_host_thread = enabled; }
 
 static HANDLE open_path(const char *path,ACCESS_MASK access,ULONG share,ULONG disposition,ULONG options)
 {
@@ -270,6 +273,15 @@ static HANDLE open_path(const char *path,ACCESS_MASK access,ULONG share,ULONG di
     HANDLE handle=asb_fs_open(NULL,wide,access,OBJ_CASE_INSENSITIVE|OBJ_DONT_REPARSE,share,disposition,options,0);
     DWORD error=GetLastError();free(wide);SetLastError(error);
     return handle;
+}
+void *asb_files_lock_directory(const char *path)
+{
+    HANDLE h=open_path(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_OPEN,FILE_DIRECTORY_FILE);
+    if (h==INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h,&info) || !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) { CloseHandle(h);return NULL; }
+    return h;
 }
 
 static HANDLE open_staged(HANDLE root,const char *path,ACCESS_MASK access,ULONG share,ULONG disposition,ULONG options,ULONG attributes)
@@ -383,6 +395,9 @@ static FILE *open_file(const char *path,const FileStage *stage,uint64_t *size)
     if (!GetFileInformationByHandle(handle,&data) || data.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) {
         DWORD error=(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)?ERROR_REPARSE_POINT_ENCOUNTERED:ERROR_ACCESS_DENIED;
         CloseHandle(handle);SetLastError(error);return NULL;
+    }
+    if (restricted_host_thread && !stage && data.nNumberOfLinks != 1) {
+        CloseHandle(handle);SetLastError(ERROR_ACCESS_DENIED);return NULL;
     }
     if (size) *size=((uint64_t)data.nFileSizeHigh<<32)|data.nFileSizeLow;
     int fd=_open_osfhandle((intptr_t)handle,stage?_O_WRONLY|_O_BINARY:_O_RDONLY|_O_BINARY);

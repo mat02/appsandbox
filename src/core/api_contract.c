@@ -410,7 +410,7 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
     if (post && !wcscmp(path,L"input/wait")) return L"wait_control";
     if (post && !wcscmp(path,L"ssh/sessions")) return L"ssh_open";
     if (post && !wcscmp(path,L"files/list")) return L"file_list";
-    if (!wcscmp(path,L"files/transfers")) return post?L"file_transfer_start":get?L"file_transfer_list":NULL;
+    if (!wcscmp(path,L"files/transfers")) return post?L"file_transfer_start":get?L"file_transfer_list":del?L"file_transfer_clear":NULL;
     if (post && !wcscmp(path,L"files/transfers/batch")) return L"file_transfer_batch";
     if (!wcsncmp(path,L"files/transfers/ft-",19) && wcslen(path)==35) {
         uint64_t id=route_session_id(path+19);

@@ -123,6 +123,15 @@ scripts and MCP clients. `GET /v1/version` and all management routes require
 authentication; only the static `/ui/` assets and the login endpoint are
 anonymous.
 
+In the browser VM viewer, **File transfer** opens a new tab with host and guest
+file panes. Select files or folders and use **Send to VM** or **Save to host**.
+Paths in the host pane are on the AppSandbox host, not the browser device.
+The VM must be running with a compatible guest agent and a signed-in user.
+On a Windows service host, host-side file access is confined to
+`C:\AppSandboxTransfers`; place files there before sending them. Reparse points
+and multiply linked source files are rejected. Authenticated API users can read
+and write files within this directory using the service account.
+
 
 
 ### Python

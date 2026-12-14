@@ -1270,7 +1270,8 @@ static DWORD WINAPI headless_http_thread(void *context)
 static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id)
 {
     if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status") &&
-        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel")) {
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") &&
+        wcscmp(operation,L"file_transfer_cancel") && wcscmp(operation,L"file_transfer_clear")) {
         send_err(request->RequestId,409,"Conflict","not_running","VM is not running.");return;
     }
     AutomationCall *call=calloc(1,sizeof(*call));
@@ -1278,7 +1279,8 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     if (!body_to_wide(request,call->body,ARRAYSIZE(call->body))) {
         free(call);send_err(request->RequestId,400,"Bad Request","invalid_arg","Invalid or oversized request body.");return;
     }
-    if (!call->body[0]) wcscpy_s(call->body,ARRAYSIZE(call->body),L"{}");
+    if (!call->body[0]) wcscpy_s(call->body,ARRAYSIZE(call->body),
+        !wcscmp(operation,L"file_transfer_list") ? L"{\"hideCleared\":true}" : L"{}");
     call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;
     wcscpy_s(call->target.name,ARRAYSIZE(call->target.name),vm->name);
     wcscpy_s(call->target.os_type,ARRAYSIZE(call->target.os_type),vm->os_type);
@@ -1665,7 +1667,8 @@ static BOOL asset_name_allowed(const wchar_t *name)
 {
     static const wchar_t *allowed[] = {
         L"index.html", L"app.js", L"style.css", L"api.js", L"host-bridge.js",
-        L"browser_bridge.js", L"viewer.js", L"keymap.js", L"favicon.ico"
+        L"browser_bridge.js", L"viewer.js", L"keymap.js", L"favicon.ico",
+        L"file-explorer.html", L"file-explorer.js"
     };
     for (size_t i = 0; i < ARRAYSIZE(allowed); ++i)
         if (!wcscmp(name, allowed[i])) return TRUE;

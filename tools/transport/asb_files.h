@@ -44,6 +44,10 @@ typedef struct {
 
 typedef int (*AsbFilesEntry)(void *,const char *,const AsbFilesInfo *);
 
+#ifdef _WIN32
+void asb_files_restrict_host_thread(int enabled);
+void *asb_files_lock_directory(const char *path);
+#endif
 int asb_files_join_path(char *,const char *,const char *,int,char);
 int asb_files_valid_child(const char *,int);
 uint32_t asb_files_resolve(const char *,const char *,char *);

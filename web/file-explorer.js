@@ -7,6 +7,21 @@ let transfers = [], showHiddenFiles = false, maxBatchItems = 0;
 let linkReview = null;
 let clearingHistory = false, historyRevision = 0;
 let closing = false, dragSource = null;
+const browserVmId = new URLSearchParams(location.hash.slice(1)).get('vmId');
+const browserMode = !hostBridge.isWebView2 && !hostBridge.isWKWebView;
+const browserBase = '/v1/vm-ids/' + encodeURIComponent(browserVmId || '') + '/files';
+
+async function browserRequest(action, data) {
+    if (!/^vm-(?!0000000000000000$)[0-9a-f]{16}$/.test(browserVmId || '')) throw new Error('Invalid VM ID.');
+    if (action === 'file_list') return AsbApi.post(browserBase + '/list', data);
+    if (action === 'file_transfer_start') return AsbApi.post(browserBase + '/transfers', data);
+    if (action === 'file_transfer_batch') return AsbApi.post(browserBase + '/transfers/batch', data);
+    if (action === 'file_transfer_list') return AsbApi.get(browserBase + '/transfers');
+    if (action === 'file_transfer_clear') return AsbApi.del(browserBase + '/transfers');
+    if (action === 'file_transfer_status') return AsbApi.get(browserBase + '/transfers/' + encodeURIComponent(data.transferId));
+    if (action === 'file_transfer_cancel') return AsbApi.del(browserBase + '/transfers/' + encodeURIComponent(data.transferId));
+    throw new Error('Unknown file operation.');
+}
 const fileAccessDenied = 5, fileServiceNotReady = 21, fileNotFound = 1168, fileOperationCancelled = 1223;
 const symbolicLinksPresent = 0x10002;
 const symbolicLinkDialog = document.getElementById('symbolic-link-dialog');
@@ -19,6 +34,10 @@ const filterSort = document.getElementById('file-sort'), filterMin = document.ge
 let filterPane = null, filterKind = null;
 
 function request(action, data) {
+    if (browserMode) return browserRequest(action, data).catch(error => {
+        if (error.body && error.body.error && error.body.error.code === 'symbolic_links_present') error.code = 0x10002;
+        throw error;
+    });
     const requestId = ++nextRequest;
     return new Promise((resolve, reject) => {
         pending.set(requestId, { resolve, reject });
@@ -677,7 +696,11 @@ function startTransfer(pane) {
         'file_transfer_batch', links.size ? links : null);
 }
 
-document.getElementById('close').onclick = () => { closing = true; hostBridge.send('close'); };
+document.getElementById('close').onclick = () => {
+    closing = true;
+    if (browserMode) window.close();
+    else hostBridge.send('close');
+};
 window.addEventListener('pagehide', () => { closing = true; });
 showHidden.onclick = () => {
     showHiddenFiles = !showHiddenFiles;
@@ -697,4 +720,10 @@ window.onHostMessage = async message => {
     }
 };
 if (hostBridge.isWebView2) window.chrome.webview.addEventListener('message', event => window.onHostMessage(event.data));
-controls(); hostBridge.send('uiReady');
+controls();
+if (browserMode) {
+    AsbApi.session().then(session => {
+        if (!session) throw new Error('Your session expired. Sign in to AppSandbox and reopen file transfer.');
+        window.onHostMessage({ type: 'ready', maxBatchItems: 128 });
+    }).catch(error => { setTransferError(error.message); });
+} else hostBridge.send('uiReady');

@@ -56,6 +56,9 @@ static SRWLOCK registry=SRWLOCK_INIT;
 static CONDITION_VARIABLE changed=CONDITION_VARIABLE_INIT;
 static HANDLE host_token;
 static char host_profile[ASB_FILES_PATH_MAX];
+static HANDLE service_root;
+static int service_transfer;
+static const char service_path[] = "C:\\AppSandboxTransfers";
 static void wait_changed(unsigned timeout) { SleepConditionVariableSRW(&changed,&registry,timeout,0); }
 static void signal_changed(void) { WakeAllConditionVariable(&changed); }
 static void lock(void) { AcquireSRWLockExclusive(&registry); }
@@ -65,12 +68,24 @@ typedef SOCKET Channel;
 #define BAD_CHANNEL INVALID_SOCKET
 static Channel connect_channel(const AsbFilesTarget *t) { return asb_channel_connect(t,ASB_CH_FILES,3000); }
 static void close_channel(Channel c) { closesocket(c); }
-static int host_access(void) { return host_token && ImpersonateLoggedOnUser(host_token); }
-static void host_access_end(int access) { if (access) RevertToSelf(); }
+static int host_access(void) {
+    if (service_root) { asb_files_restrict_host_thread(1);return 2; }
+    return host_token && ImpersonateLoggedOnUser(host_token);
+}
+static void host_access_end(int access) {
+    if (access==2) asb_files_restrict_host_thread(0);
+    else if (access) RevertToSelf();
+}
 static int host_home(char *out)
 {
     if (!host_profile[0]) return 0;
     memcpy(out,host_profile,strlen(host_profile)+1);return 1;
+}
+static int host_path_allowed(const char *path)
+{
+    size_t n=strlen(service_path);
+    return !service_transfer || (service_root && !_strnicmp(path,service_path,n) &&
+        (!path[n] || path[n]=='\\' || path[n]=='/'));
 }
 
 ASB_API void asb_file_init(void)
@@ -78,6 +93,15 @@ ASB_API void asb_file_init(void)
     lock();stopping=0;memset(active_runs,0,sizeof(active_runs));int initialized=host_token!=NULL;unlock();
     if (initialized) return;
     host_profile[0]=0;
+    DWORD process_session;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(),&process_session)) return;
+    if (process_session==0) {
+        service_transfer=1;
+        if (!CreateDirectoryW(L"C:\\AppSandboxTransfers",NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return;
+        service_root=asb_files_lock_directory(service_path);
+        if (service_root) strcpy_s(host_profile,sizeof(host_profile),service_path);
+        return;
+    }
     HANDLE process=NULL,token=NULL,linked=NULL;
     DWORD pid=0,session=0,shell_session=0,bytes=0;
     HWND shell=GetShellWindow();
@@ -142,6 +166,7 @@ static int host_home(char *out)
     if (!owner_uid || getpwuid_r(owner_uid,&storage,buffer,sizeof(buffer),&user) || !user || !user->pw_dir || strlen(user->pw_dir)>=ASB_FILES_PATH_MAX) return 0;
     strcpy(out,user->pw_dir);return 1;
 }
+static int host_path_allowed(const char *path) { (void)path;return 1; }
 #endif
 
 #ifdef _WIN32
@@ -366,6 +391,7 @@ static void release_host_if_idle(void)
 {
 #ifdef _WIN32
     if (stopping && !pending_work() && host_token) { CloseHandle(host_token);host_token=NULL; }
+    if (stopping && !pending_work() && service_root) { CloseHandle(service_root);service_root=NULL; }
 #endif
 }
 
@@ -474,6 +500,7 @@ static uint32_t start_jobs(const AsbFilesTarget *target,const AsbFileRequest *re
     char home[ASB_FILES_PATH_MAX],path[ASB_FILES_PATH_MAX];
     if (!host_home(home)) return ASB_FILES_DENIED;
     e=asb_files_resolve(home,request->host_path,path);if (e) return e;
+    if (!host_path_allowed(path)) return ASB_FILES_DENIED;
 #ifdef _WIN32
     int host_windows=1,guest_windows=!_wcsicmp(target->os_type,L"Windows");
 #else
@@ -658,7 +685,10 @@ static uint32_t execute_browse(BrowseWork *work,char **out)
         char home[ASB_FILES_PATH_MAX];
         int access=host_access();
         if (!access || !host_home(home)) error=ASB_FILES_DENIED;
-        else if (!(error=asb_files_resolve(home,input,path))) error=asb_files_list(path,listing_entry,&list);
+        else if (!(error=asb_files_resolve(home,input,path))) {
+            if (!host_path_allowed(path)) error=ASB_FILES_DENIED;
+            else error=asb_files_list(path,listing_entry,&list);
+        }
         if (access) host_access_end(access);
     }
     if (operation_cancelled(&browse->cancelled)) error=ASB_FILES_CANCELLED;

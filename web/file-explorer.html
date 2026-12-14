@@ -57,6 +57,9 @@ input { -webkit-user-select:text; user-select:text; }
 .file-actions .field-warn { margin-right:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #transfer-history-button { min-width:32px; font-size:18px; line-height:1; }
 #symbolic-link-dialog { color:var(--text); margin:auto; }
+@media(max-width:600px) {
+  .file-panes { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)); }
+}
 #symbolic-link-dialog::backdrop { background:rgba(0,0,0,.6); }
 </style>
 </head>
@@ -97,6 +100,7 @@ input { -webkit-user-select:text; user-select:text; }
     <span class="field-warn" id="filter-error" role="status"></span>
     <div class="modal-buttons"><button id="file-filter-clear">Clear</button><button class="primary" id="file-filter-apply">Apply</button></div>
 </div>
+<script src="api.js"></script>
 <script src="host-bridge.js"></script>
 <script src="file-explorer.js"></script>
 </body>
